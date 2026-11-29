@@ -82,11 +82,22 @@ pub struct LoadStep {
 #[serde(tag = "dist", rename_all = "snake_case")]
 pub enum Latency {
     None,
-    Fixed { ms: f64 },
-    Uniform { min_ms: f64, max_ms: f64 },
-    Normal { mean_ms: f64, stddev_ms: f64 },
+    Fixed {
+        ms: f64,
+    },
+    Uniform {
+        min_ms: f64,
+        max_ms: f64,
+    },
+    Normal {
+        mean_ms: f64,
+        stddev_ms: f64,
+    },
     /// Long-tailed, like most real services. Give the median and the p99 you want.
-    Lognormal { median_ms: f64, p99_ms: f64 },
+    Lognormal {
+        median_ms: f64,
+        p99_ms: f64,
+    },
 }
 
 impl Default for Latency {
@@ -207,8 +218,12 @@ impl Config {
                 return Err(format!("route path must start with '/': {}", r.path));
             }
             check_status("route status", r.status)?;
-            if let Some(l) = &r.latency { check_latency(l)?; }
-            if let Some(e) = &r.errors { check_errors(e)?; }
+            if let Some(l) = &r.latency {
+                check_latency(l)?;
+            }
+            if let Some(e) = &r.errors {
+                check_errors(e)?;
+            }
             let params: Vec<&str> = r.path.split('/').filter_map(|s| s.strip_prefix(':')).collect();
             let body = Template::compile(&r.body, &params).map_err(|e| format!("route {} body: {e}", r.path))?;
             let mut headers = Vec::new();

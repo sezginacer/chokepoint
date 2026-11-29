@@ -1,0 +1,27 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and the project uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+- Response templates: path, query, header and JSON or form body fields with
+  `{{ source | filter }}`, compiled at config load and escaped by default.
+- Templated response header values.
+- Dockerfile, Docker Compose setup with Prometheus, Makefile and CI.
+
+### Fixed
+- Response header values were never templated.
+
+## [0.1.0] - 2026-11-30
+
+### Added
+- Capacity model: concurrency slots, bounded queue and queue timeout.
+- Token-bucket rate limit.
+- Latency distributions (`fixed`, `uniform`, `normal`, `lognormal`) and a load curve.
+- Error and hang injection, globally and per route.
+- Admin API for changing the config while a test runs.
+- Prometheus metrics.
+- k6 scenario that degrades the dependency mid-test and reports each phase.

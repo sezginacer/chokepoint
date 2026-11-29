@@ -209,7 +209,11 @@ fn parse_steps(s: &str) -> Result<Vec<Step>, String> {
                 }
                 steps.push(match quote {
                     Some(_) => Step::Key(tok),
-                    None => Step::Index(tok.trim().parse().map_err(|_| format!("'[{tok}]' is not an index; quote keys: [\"{tok}\"]"))?),
+                    None => Step::Index(
+                        tok.trim()
+                            .parse()
+                            .map_err(|_| format!("'[{tok}]' is not an index; quote keys: [\"{tok}\"]"))?,
+                    ),
                 });
             }
             _ => return Err(format!("unexpected '{c}' in body path")),
@@ -238,7 +242,8 @@ fn parse_filter(s: &str) -> Result<Filter, String> {
 }
 
 fn parse_literal(a: &str) -> Result<Value, String> {
-    let quoted = a.len() >= 2 && ((a.starts_with('"') && a.ends_with('"')) || (a.starts_with('\'') && a.ends_with('\'')));
+    let quoted =
+        a.len() >= 2 && ((a.starts_with('"') && a.ends_with('"')) || (a.starts_with('\'') && a.ends_with('\'')));
     if quoted {
         return Ok(Value::String(a[1..a.len() - 1].to_string()));
     }
@@ -297,7 +302,9 @@ impl<'a> Ctx<'a> {
     fn query_param(&self, name: &str) -> Option<&str> {
         self.query_pairs
             .get_or_init(|| {
-                form_urlencoded::parse(self.query.unwrap_or("").as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect()
+                form_urlencoded::parse(self.query.unwrap_or("").as_bytes())
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect()
             })
             .iter()
             .find(|(k, _)| k == name)
@@ -305,7 +312,9 @@ impl<'a> Ctx<'a> {
     }
 }
 
-fn first_values<'a>(pairs: impl Iterator<Item = (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>) -> Map<String, Value> {
+fn first_values<'a>(
+    pairs: impl Iterator<Item = (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>,
+) -> Map<String, Value> {
     let mut m = Map::new();
     for (k, v) in pairs {
         m.entry(k.into_owned()).or_insert_with(|| Value::String(v.into_owned()));
@@ -326,7 +335,8 @@ fn lookup<'v>(mut v: &'v Value, steps: &[Step]) -> Option<&'v Value> {
 }
 
 fn uuid_v4() -> String {
-    let b = (rand::random::<u128>() & !(0xF000u128 << 64) & !(0xC000u128 << 48)) | (0x4000u128 << 64) | (0x8000u128 << 48);
+    let b =
+        (rand::random::<u128>() & !(0xF000u128 << 64) & !(0xC000u128 << 48)) | (0x4000u128 << 64) | (0x8000u128 << 48);
     let h = format!("{b:032x}");
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
@@ -344,7 +354,8 @@ impl Source {
             Source::Path => s(ctx.path),
             Source::Query => s(ctx.query.unwrap_or("")),
             Source::NowMs => {
-                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+                let ms =
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
                 Some(Value::from(ms as u64))
             }
             Source::Rand => Some(Value::String(format!("{:016x}", rand::random::<u64>()))),
@@ -377,7 +388,8 @@ fn render_expr(src: &Source, filters: &[Filter], ctx: &Ctx, escape: Escape) -> S
     for f in filters {
         match f {
             Filter::Default(d) => {
-                let empty = matches!(&v, None | Some(Value::Null)) || matches!(&v, Some(Value::String(s)) if s.is_empty());
+                let empty =
+                    matches!(&v, None | Some(Value::Null)) || matches!(&v, Some(Value::String(s)) if s.is_empty());
                 if empty {
                     v = Some(d.clone());
                 }
@@ -480,7 +492,18 @@ mod tests {
 
     #[test]
     fn compile_errors() {
-        for bad in ["{{nope}}", "{{body.}}", "{{body[x]}}", "{{query.}}", "{{path.id}}", "{{body.a | shout}}", "{{default}}", "{{body.a | default:abc}}", "{{body", "{{ }}"] {
+        for bad in [
+            "{{nope}}",
+            "{{body.}}",
+            "{{body[x]}}",
+            "{{query.}}",
+            "{{path.id}}",
+            "{{body.a | shout}}",
+            "{{default}}",
+            "{{body.a | default:abc}}",
+            "{{body",
+            "{{ }}",
+        ] {
             assert!(Template::compile(bad, &[]).is_err(), "should reject {bad}");
         }
         assert!(Template::compile("{{path.id}}", &["id"]).is_ok());

@@ -1,1 +1,22 @@
-target/
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local configs and test output (keep config.yaml in the repo)
+*.local.yaml
+*.local.yml
+.env
+.env.*
+k6/*.json
+k6/*.html
+*.log
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

@@ -71,8 +71,7 @@ impl Gate {
         if position >= cap.queue_size {
             return Err(GateError::QueueFull);
         }
-        let deadline = (cap.queue_timeout_ms > 0)
-            .then(|| Instant::now() + Duration::from_millis(cap.queue_timeout_ms));
+        let deadline = (cap.queue_timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(cap.queue_timeout_ms));
 
         loop {
             let notified = self.notify.notified();
@@ -136,7 +135,11 @@ pub fn sample_ms(l: &Latency) -> f64 {
         Latency::None => 0.0,
         Latency::Fixed { ms } => ms,
         Latency::Uniform { min_ms, max_ms } => {
-            if max_ms > min_ms { rand::Rng::random_range(&mut rng, min_ms..=max_ms) } else { min_ms }
+            if max_ms > min_ms {
+                rand::Rng::random_range(&mut rng, min_ms..=max_ms)
+            } else {
+                min_ms
+            }
         }
         Latency::Normal { mean_ms, stddev_ms } => {
             Normal::new(mean_ms, stddev_ms).map(|d| d.sample(&mut rng)).unwrap_or(mean_ms)
@@ -153,17 +156,12 @@ pub fn sample_ms(l: &Latency) -> f64 {
 
 /// Extra latency from the highest load step whose threshold is exceeded (curve is sorted).
 pub fn load_extra_ms(curve: &[LoadStep], in_flight: usize) -> f64 {
-    curve
-        .iter()
-        .rev()
-        .find(|s| in_flight > s.above_inflight)
-        .map_or(0.0, |s| s.extra_ms as f64)
+    curve.iter().rev().find(|s| in_flight > s.above_inflight).map_or(0.0, |s| s.extra_ms as f64)
 }
 
 // ---------- metrics ----------
 
-const BUCKETS_S: [f64; 15] =
-    [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0];
+const BUCKETS_S: [f64; 15] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0];
 
 #[derive(Default)]
 pub struct Histogram {
@@ -225,21 +223,31 @@ impl Metrics {
     pub fn render(&self, gate: &Gate, cfg: &Config) -> String {
         use std::fmt::Write;
         let mut out = String::new();
-        out.push_str("# HELP chokepoint_requests_total Requests by outcome.\n# TYPE chokepoint_requests_total counter\n");
+        out.push_str(
+            "# HELP chokepoint_requests_total Requests by outcome.\n# TYPE chokepoint_requests_total counter\n",
+        );
         for (k, v) in self.counters() {
             let _ = writeln!(out, "chokepoint_requests_total{{outcome=\"{k}\"}} {v}");
         }
         let gauges = [
             ("chokepoint_in_flight", "Requests holding a slot.", gate.in_flight.load(SeqCst) as f64),
             ("chokepoint_queued", "Requests waiting for a slot.", gate.queued.load(SeqCst) as f64),
-            ("chokepoint_config_max_concurrency", "Configured slot count (0 = unlimited).", cfg.capacity.max_concurrency as f64),
+            (
+                "chokepoint_config_max_concurrency",
+                "Configured slot count (0 = unlimited).",
+                cfg.capacity.max_concurrency as f64,
+            ),
             ("chokepoint_config_queue_size", "Configured queue size.", cfg.capacity.queue_size as f64),
             ("chokepoint_config_rate_limit_rps", "Configured rate limit (0 = off).", cfg.rate_limit.rps),
         ];
         for (name, help, v) in gauges {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}");
         }
-        self.latency.render("chokepoint_response_seconds", "Arrival to response, for requests that got a slot.", &mut out);
+        self.latency.render(
+            "chokepoint_response_seconds",
+            "Arrival to response, for requests that got a slot.",
+            &mut out,
+        );
         self.queue_wait.render("chokepoint_queue_wait_seconds", "Time spent waiting for a slot.", &mut out);
         out
     }

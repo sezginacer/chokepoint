@@ -44,7 +44,10 @@ async fn main() {
     let listen = cfg.listen.clone();
     println!(
         "chokepoint listening on {listen} | max_concurrency={} queue_size={} rate_limit_rps={} routes={}",
-        cfg.capacity.max_concurrency, cfg.capacity.queue_size, cfg.rate_limit.rps, cfg.routes.len()
+        cfg.capacity.max_concurrency,
+        cfg.capacity.queue_size,
+        cfg.rate_limit.rps,
+        cfg.routes.len()
     );
 
     let state = Arc::new(AppState {
@@ -169,7 +172,8 @@ fn build_response(route: &Route, ctx: &template::Ctx) -> Response {
             b = b.header(name, v);
         }
     }
-    b.body(Body::from(c.body.render(ctx, c.escape))).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    b.body(Body::from(c.body.render(ctx, c.escape)))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn status(code: u16) -> StatusCode {
@@ -185,8 +189,12 @@ fn json(code: StatusCode, body: &str) -> Response {
 fn apply(st: &AppState, new: Config, how: &str) -> Response {
     println!(
         "config {how}: max_concurrency={} queue_size={} queue_timeout_ms={} rate_limit_rps={} load_steps={} routes={}",
-        new.capacity.max_concurrency, new.capacity.queue_size, new.capacity.queue_timeout_ms,
-        new.rate_limit.rps, new.load_curve.len(), new.routes.len()
+        new.capacity.max_concurrency,
+        new.capacity.queue_size,
+        new.capacity.queue_timeout_ms,
+        new.rate_limit.rps,
+        new.load_curve.len(),
+        new.routes.len()
     );
     st.cfg.store(Arc::new(new));
     st.gate.wake_all(); // waiters re-check against the new limit

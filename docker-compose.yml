@@ -1,0 +1,25 @@
+# chokepoint with Prometheus scraping it every second.
+#   docker compose up --build
+#   chokepoint: http://localhost:8080    Prometheus: http://localhost:9090
+services:
+  chokepoint:
+    build: .
+    image: chokepoint:local
+    ports:
+      - "8080:8080"
+    volumes:
+      # edit config.yaml, then: curl -X POST localhost:8080/__admin/reload
+      - ./config.yaml:/etc/chokepoint/config.yaml:ro
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - chokepoint

@@ -3,6 +3,12 @@ name = "chokepoint"
 description = "A configurable fake for a slow, capacity-limited external dependency, for load testing."
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/sezginacer/chokepoint"
+keywords = ["load-testing", "mock", "chaos", "latency", "k6"]
+categories = ["development-tools::testing", "command-line-utilities"]
 
 [dependencies]
 axum = "0.8"

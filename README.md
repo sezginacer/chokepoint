@@ -7,10 +7,12 @@
 A fake external service that answers like the real one,<br>
 but with **capacity, queueing, latency and failures you control**, even mid-test.
 
+[![CI](https://github.com/sezginacer/chokepoint/actions/workflows/ci.yml/badge.svg)](https://github.com/sezginacer/chokepoint/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/Rust-1.85%2B-b7410e?logo=rust&logoColor=white)
 ![Tokio](https://img.shields.io/badge/async-tokio%20%2B%20axum-2b6cb0)
 ![k6](https://img.shields.io/badge/load%20test-k6-7d64ff?logo=k6&logoColor=white)
 ![Prometheus](https://img.shields.io/badge/metrics-Prometheus-e6522c?logo=prometheus&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 [Why](#-why) · [Quick start](#-quick-start) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Templates](#-response-templates) · [Live changes](#-change-it-while-the-test-runs) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Metrics](#-metrics)
 
@@ -73,19 +75,49 @@ Prometheus metrics for outcomes, in-flight and queued requests, latency and queu
 
 ## 🚀 Quick start
 
-Requires Rust 1.85 or newer.
+**With Cargo** (Rust 1.85 or newer):
 
 ```bash
 git clone https://github.com/sezginacer/chokepoint && cd chokepoint
 cargo run --release -- config.yaml
 ```
 
-```console
-$ curl -s 127.0.0.1:8080/v1/customers/42
-{"id":"42","name":"Test Customer","status":"ACTIVE","fetchedAt":1795989127376}
+**With Docker:**
+
+```bash
+docker build -t chokepoint .
+docker run --rm -p 8080:8080 -v "$PWD/config.yaml:/etc/chokepoint/config.yaml:ro" chokepoint
 ```
 
-Then point your app's dependency URL at `http://<chokepoint-host>:8080`.
+**With Docker Compose**, which also starts Prometheus scraping chokepoint every second on [localhost:9090](http://localhost:9090):
+
+```bash
+docker compose up --build
+```
+
+Then:
+
+```console
+$ curl -s 127.0.0.1:8080/v1/customers/42
+{"id":"42","name":"Test Customer","status":"ACTIVE","include":"","fetchedAt":1795989127376}
+```
+
+Point your app's dependency URL at `http://<chokepoint-host>:8080`.
+
+<details>
+<summary><b>🧰 Make targets</b></summary>
+
+<br>
+
+| Target | What it does |
+|---|---|
+| `make run` | Build and run with `CONFIG` (default `config.yaml`) |
+| `make check` | Format check, clippy and tests, the same as CI |
+| `make load` | Run the k6 scenario. Takes `APP_URL`, `MOCK_URL`, `RATE`, `PHASE_S` |
+| `make docker` | Build the Docker image |
+| `make up` / `make down` | Start or stop chokepoint and Prometheus with Docker Compose |
+
+</details>
 
 ## ⚙️ How it works
 
@@ -314,7 +346,7 @@ If that is below the incoming rate, the queue built up during an outage never dr
 | `chokepoint_queue_wait_seconds` | histogram | Time spent waiting for a slot |
 | `chokepoint_config_*` | gauge | Current limits, so config changes show up on your graphs |
 
-Put these next to your app's own metrics on one dashboard. That is where cause and effect become visible.
+Put these next to your app's own metrics on one dashboard. That is where cause and effect become visible. [`deploy/prometheus.yml`](deploy/prometheus.yml) has a commented-out job for adding your app.
 
 ## 💡 Tips
 
@@ -326,6 +358,16 @@ Put these next to your app's own metrics on one dashboard. That is where cause a
 
 - Capacity and rate limit apply to the whole service, not per route. Latency and faults can be set per route.
 - There are no network-level faults (connection resets, slow response bodies). For those, put [Toxiproxy](https://github.com/Shopify/toxiproxy) in front of chokepoint.
+- State lives in memory, in one process. Several instances behind a load balancer each have their own capacity and config.
+- The admin API has no authentication. Run chokepoint on a private network only; see [SECURITY.md](SECURITY.md).
+
+## 🤝 Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## 📄 License
+
+[MIT](LICENSE)
 
 <div align="center">
 <br>

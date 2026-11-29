@@ -1,0 +1,7 @@
+target/
+.git/
+.github/
+k6/
+*.md
+*.log
+.DS_Store
