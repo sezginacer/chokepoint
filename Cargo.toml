@@ -1,6 +1,6 @@
 [package]
 name = "chokepoint"
-description = "A configurable fake for a slow, capacity-limited external dependency, for load testing."
+description = "Simulates an external service with controllable capacity, latency and faults, to load test what happens when a dependency becomes the bottleneck."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"

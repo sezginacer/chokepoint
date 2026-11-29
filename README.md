@@ -4,7 +4,7 @@
 
 ### Find out what your app does when a dependency becomes the bottleneck.
 
-A fake external service that answers like the real one,<br>
+A stand-in for your external service that answers like the real one,<br>
 but with **capacity, queueing, latency and failures you control**, even mid-test.
 
 [![CI](https://github.com/sezginacer/chokepoint/actions/workflows/ci.yml/badge.svg)](https://github.com/sezginacer/chokepoint/actions/workflows/ci.yml)
@@ -235,7 +235,7 @@ An expression is `{{ source | filter | filter }}`.
 | `body.<field>…` | A field of the request body. Walk with `.field`, `.0` or `[0]`, and `["key.with.dots"]`. JSON bodies work with any content type; `application/x-www-form-urlencoded` bodies are read as flat fields |
 | `body` | The raw request body |
 | `method`, `path`, `query` | The request method, path and raw query string |
-| `now_ms`, `rand`, `uuid` | Unix time in ms, a random 16-digit hex id, a random UUID v4 |
+| Generators | Random values, sequences and timestamps; see below |
 
 | Filter | Effect |
 |---|---|
@@ -245,6 +245,33 @@ An expression is `{{ source | filter | filter }}`.
 | `raw` | Turns off JSON escaping for this value |
 
 A missing value renders as an empty string, or as `null` with `json`. Numbers, booleans, objects and arrays render as JSON in any case.
+
+### 🎲 Generators
+
+Generators produce a new value on every response. Arguments are literals, checked when the config loads.
+
+```yaml
+body: >-
+  {"accountNo":"{{random.digits(10)}}","seq":{{seq(1000)}},"score":{{random.int(300, 850)}},
+   "balance":{{random.float(0, 5000, 2)}},"vip":{{random.bool(0.1)}},
+   "tier":{{random.pick('gold', 'silver', 'bronze') | json}},
+   "createdAt":"{{now.iso}}","expiresAt":"{{now.iso(86400)}}"}
+```
+
+| Generator | Produces | Example output |
+|---|---|---|
+| `random.int(min, max)` | Whole number, both ends included | `653` |
+| `random.float(min, max[, decimals])` | Number rounded to `decimals` (default 2, up to 10) | `216.93` |
+| `random.bool[(p)]` | `true` with probability `p` (default 0.5) | `false` |
+| `random.string(len[, charset])` | String of `len` characters. Charsets: `alnum` (default), `alpha`, `lower`, `upper`, `digits`, `hex` | `cI1qEC8iis4B` |
+| `random.hex(len)`, `random.digits(len)` | Shorthands for those charsets | `46c185d4`, `5543010684` |
+| `random.uuid` or `uuid` | UUID v4 | `d93a278c-cd01-4786-a0cb-e2000d70de79` |
+| `random.pick(a, b, …)` | One of the given values, as given: strings stay strings, numbers stay numbers | `"gold"` |
+| `seq[(start)]` | A counter shared by the whole process, increasing by 1 per use. Default start is 1 | `1000`, `1001` |
+| `now.ms[(offset)]`, `now.s[(offset)]`, `now.iso[(offset)]` | Current time in Unix milliseconds, Unix seconds or ISO 8601 UTC. `offset` is in seconds and may be negative | `2026-11-30T22:12:00.531Z` |
+| `rand`, `now_ms` | Older forms of `random.hex(16)` and `now.ms` | |
+
+Numbers and booleans render bare, so put them outside quotes. Strings render escaped, so put them inside quotes or add `| json`. Length is capped at 4096 and `random.pick` at 256 values.
 
 > [!IMPORTANT]
 > **Templates are safe by design.**

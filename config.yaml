@@ -1,7 +1,7 @@
 # chokepoint example config. Every field is optional; missing ones take their defaults.
 listen: "0.0.0.0:8080"
 
-# How much work the fake service can do at once, and where the rest waits.
+# How much work the simulated service can do at once, and where the rest waits.
 capacity:
   max_concurrency: 50      # requests processed at the same time (0 = unlimited)
   queue_size: 200          # requests allowed to wait for a free slot
@@ -44,7 +44,10 @@ errors:
 # The first matching route wins. ":name" captures a path segment, a trailing "*" matches the rest.
 # Bodies and header values are templates: {{ source | filter }}
 #   sources: path.<name>  query.<name>  header.<name>  body.<field>.<field>[0]  body
-#            method  path  query  now_ms  rand  uuid
+#            method  path  query
+#   generators: random.int(min, max)  random.float(min, max, decimals)  random.bool(p)
+#               random.string(len, 'alnum|alpha|lower|upper|digits|hex')  random.hex(len)
+#               random.digits(len)  random.pick('a', 'b')  uuid  seq(start)  now.ms  now.s  now.iso(offset_s)
 #   filters: json  default:<value>  upper  lower  raw
 # In JSON responses, strings are escaped for use inside "...". Outside quotes, add | json.
 # See the README for details.
@@ -59,7 +62,8 @@ routes:
     headers:
       X-Request-Id: "{{header.x-request-id | default:'generated'}}"
     body: >-
-      {"paymentId":"{{uuid}}","status":"APPROVED",
+      {"paymentId":"{{uuid}}","status":"{{random.pick('APPROVED', 'APPROVED', 'APPROVED', 'PENDING')}}",
+      "authCode":"{{random.digits(6)}}","processedAt":"{{now.iso}}",
       "orderId":"{{body.orderId}}","amount":{{body.amount | default:0 | json}},
       "currency":"{{body.currency | default:'TRY' | upper}}",
       "firstItem":{{body.items[0] | json}}}

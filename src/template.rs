@@ -13,6 +13,7 @@
 //! - Nothing is executed: sources are a fixed list, filters are a fixed list,
 //!   and paths into the body are plain key/index lookups with a depth limit.
 
+use crate::generators::{self, Gen};
 use axum::http::HeaderMap;
 use serde_json::{Map, Value};
 use std::cell::OnceCell;
@@ -45,10 +46,8 @@ enum Source {
     Method,
     Path,
     Query,
-    NowMs,
-    Rand,
-    Uuid,
     BodyRaw,
+    Gen(Gen),
     PathParam(String),
     QueryParam(String),
     Header(String),
@@ -135,14 +134,14 @@ fn split_pipes(s: &str) -> Result<Vec<&str>, String> {
 }
 
 fn parse_source(s: &str, path_params: &[&str]) -> Result<Source, String> {
+    if generators::is_generator(s) {
+        return generators::parse(s, parse_literal).map(Source::Gen);
+    }
     let named = |prefix: &str| s.strip_prefix(prefix).filter(|n| !n.is_empty());
     Ok(match s {
         "method" => Source::Method,
         "path" => Source::Path,
         "query" => Source::Query,
-        "now_ms" => Source::NowMs,
-        "rand" => Source::Rand,
-        "uuid" => Source::Uuid,
         "body" | "req_body" => Source::BodyRaw,
         _ => {
             if let Some(n) = named("path.") {
@@ -161,7 +160,7 @@ fn parse_source(s: &str, path_params: &[&str]) -> Result<Source, String> {
             } else {
                 return Err(format!(
                     "unknown source '{s}'. Use path.<name>, query.<name>, header.<name>, body.<field>, \
-                     body, method, path, query, now_ms, rand or uuid"
+                     body, method, path, query, or a generator such as random.int(1, 10), uuid, seq or now.iso"
                 ));
             }
         }
@@ -334,13 +333,6 @@ fn lookup<'v>(mut v: &'v Value, steps: &[Step]) -> Option<&'v Value> {
     Some(v)
 }
 
-fn uuid_v4() -> String {
-    let b =
-        (rand::random::<u128>() & !(0xF000u128 << 64) & !(0xC000u128 << 48)) | (0x4000u128 << 64) | (0x8000u128 << 48);
-    let h = format!("{b:032x}");
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
-}
-
 fn json_escape(s: &str) -> String {
     let quoted = serde_json::to_string(s).unwrap_or_default();
     quoted[1..quoted.len() - 1].to_string()
@@ -353,13 +345,7 @@ impl Source {
             Source::Method => s(ctx.method),
             Source::Path => s(ctx.path),
             Source::Query => s(ctx.query.unwrap_or("")),
-            Source::NowMs => {
-                let ms =
-                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
-                Some(Value::from(ms as u64))
-            }
-            Source::Rand => Some(Value::String(format!("{:016x}", rand::random::<u64>()))),
-            Source::Uuid => Some(Value::String(uuid_v4())),
+            Source::Gen(g) => Some(g.generate()),
             Source::BodyRaw => Some(Value::String(String::from_utf8_lossy(ctx.body).into_owned())),
             Source::PathParam(n) => ctx.params.iter().find(|(k, _)| k == n).and_then(|(_, v)| s(v)),
             Source::QueryParam(n) => ctx.query_param(n).and_then(s),
@@ -507,5 +493,54 @@ mod tests {
             assert!(Template::compile(bad, &[]).is_err(), "should reject {bad}");
         }
         assert!(Template::compile("{{path.id}}", &["id"]).is_ok());
+    }
+
+    #[test]
+    fn generators() {
+        let n: i64 = json("{{random.int(5, 7)}}", "").parse().unwrap();
+        assert!((5..=7).contains(&n));
+        assert_eq!(json("{{random.int(-3, -3)}}", ""), "-3");
+        let f: f64 = json("{{random.float(1, 2, 1)}}", "").parse().unwrap();
+        assert!((1.0..=2.0).contains(&f) && (f * 10.0).fract() == 0.0);
+        assert!(matches!(json("{{random.bool}}", "").as_str(), "true" | "false"));
+        assert_eq!(json("{{random.bool(1)}}", ""), "true");
+        let s = json("{{random.string(12, 'digits')}}", "");
+        assert!(s.len() == 12 && s.chars().all(|c| c.is_ascii_digit()));
+        assert_eq!(json("{{random.string(8)}}", "").len(), 8);
+        assert!(json("{{random.hex(6)}}", "").chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(json("{{random.pick('only')}}", ""), "only");
+        assert_eq!(json("{{random.pick('a,b|c') | json}}", ""), r#""a,b|c""#);
+        assert!(matches!(json("{{random.pick(1, 2)}}", "").as_str(), "1" | "2"));
+        assert_eq!(json("{{uuid}}", "").len(), 36);
+        assert_eq!(json("{{random.uuid}}", "").len(), 36);
+        assert_eq!(json("{{rand}}", "").len(), 16);
+        let a: u64 = json("{{seq(1000)}}", "").parse().unwrap();
+        let b: u64 = json("{{seq(1000)}}", "").parse().unwrap();
+        assert!(a >= 1000 && b > a);
+        assert!(json("{{now.iso(3600)}}", "").ends_with('Z'));
+        let (s, ms): (i64, i64) = (json("{{now.s}}", "").parse().unwrap(), json("{{now_ms}}", "").parse().unwrap());
+        assert!((ms / 1000 - s).abs() <= 1);
+    }
+
+    #[test]
+    fn generator_errors() {
+        for bad in [
+            "{{random.int(1)}}",
+            "{{random.int(9, 1)}}",
+            "{{random.int('a', 2)}}",
+            "{{random.float(0, 1, 99)}}",
+            "{{random.bool(2)}}",
+            "{{random.string(0)}}",
+            "{{random.string(99999)}}",
+            "{{random.string(5, 'emoji')}}",
+            "{{random.pick()}}",
+            "{{random.nope}}",
+            "{{random.int(1, 2}}",
+            "{{seq(-1)}}",
+            "{{uuid(4)}}",
+            "{{now.iso('x')}}",
+        ] {
+            assert!(Template::compile(bad, &[]).is_err(), "should reject {bad}");
+        }
     }
 }

@@ -1,4 +1,4 @@
-// Keeps a constant load on your app while degrading the fake dependency mid-test,
+// Keeps a constant load on your app while degrading the simulated dependency mid-test,
 // then restoring it. Results are split by phase: normal / degraded / recovery.
 //
 //   k6 run -e APP_URL=http://127.0.0.1:9000/api/orders -e MOCK_URL=http://127.0.0.1:8080 k6/degrade.js

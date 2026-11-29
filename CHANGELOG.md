@@ -10,6 +10,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Response templates: path, query, header and JSON or form body fields with
   `{{ source | filter }}`, compiled at config load and escaped by default.
 - Templated response header values.
+- Template generators with arguments: `random.int`, `random.float`, `random.bool`,
+  `random.string`, `random.hex`, `random.digits`, `random.uuid`, `random.pick`, `seq`,
+  `now.ms`, `now.s` and `now.iso` with an offset.
 - Dockerfile, Docker Compose setup with Prometheus, Makefile and CI.
 
 ### Fixed
