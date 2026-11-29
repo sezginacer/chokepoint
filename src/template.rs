@@ -543,4 +543,42 @@ mod tests {
             assert!(Template::compile(bad, &[]).is_err(), "should reject {bad}");
         }
     }
+
+    #[test]
+    fn more_sources_and_lookups() {
+        assert_eq!(render("{{query}}", &[], "", Some("a=1&b=2"), Escape::Json), "a=1&b=2");
+        assert_eq!(json("{{body}}|{{req_body}}", "plain text"), "plain text|plain text");
+        assert_eq!(json("{{header.x-tenant | lower}}", ""), "acme");
+        assert_eq!(json("{{body.m.3}}", r#"{"m":{"3":"by key"}}"#), "by key");
+        assert_eq!(json("{{body.a.b | json}}", r#"{"a":"not an object"}"#), "null");
+        assert_eq!(json("{{body.a | json}}", ""), "null", "empty body");
+        assert_eq!(json("{{body.a | json}}", "not json"), "null", "unparsable body without form type");
+        for cs in ["alnum", "alpha", "lower", "upper", "digits", "hex"] {
+            assert_eq!(json(&format!("{{{{random.string(5, '{cs}')}}}}"), "").len(), 5, "{cs}");
+        }
+        let up = json("{{random.string(40, 'upper')}}", "");
+        assert!(up.chars().all(|c| c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn more_compile_errors() {
+        let long = format!("{{{{body.{}}}}}", "a".repeat(600));
+        let deep = format!("{{{{body{}}}}}", ".a".repeat(40));
+        for bad in [
+            long.as_str(),
+            deep.as_str(),
+            "{{body.a | default:'x}}",
+            "{{body[0}}",
+            "{{body['k'x]}}",
+            "{{bodyx}}",
+            "{{body.a | default}}",
+            "{{random.float(5, 1)}}",
+            "{{now.iso(9999999999)}}",
+            "{{random.pick('a, b)}}",
+            "{{random.int(1, , 2)}}",
+            "{{random.string(5, 3)}}",
+        ] {
+            assert!(Template::compile(bad, &[]).is_err(), "should reject {bad}");
+        }
+    }
 }

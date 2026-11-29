@@ -26,6 +26,30 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --release --locked
 
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Measure (fails under 90% line coverage)
+        run: |
+          cargo llvm-cov --locked --ignore-filename-regex 'src/tests\.rs' --lcov --output-path lcov.info --fail-under-lines 90
+          {
+            echo '### Coverage'
+            echo '```'
+            cargo llvm-cov report --ignore-filename-regex 'src/tests\.rs' --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: lcov.info
+
   msrv:
     name: minimum Rust version (1.85)
     runs-on: ubuntu-latest

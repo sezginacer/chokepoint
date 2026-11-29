@@ -4,7 +4,7 @@ PHASE_S ?= 60
 APP_URL ?=
 MOCK_URL ?= http://127.0.0.1:8080
 
-.PHONY: help build run test fmt lint check load docker up down clean
+.PHONY: help build run test fmt lint check coverage load docker up down clean
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  \033[36m%-8s\033[0m %s\n", $$1, $$2}'
@@ -28,6 +28,9 @@ check: ## Everything CI runs
 	cargo fmt --all -- --check
 	cargo clippy --all-targets -- -D warnings
 	cargo test
+
+coverage: ## Line coverage report (needs cargo-llvm-cov)
+	cargo llvm-cov --ignore-filename-regex 'src/tests\.rs' --summary-only
 
 load: ## Run the k6 degrade scenario (APP_URL, MOCK_URL, RATE, PHASE_S)
 	k6 run -e MOCK_URL=$(MOCK_URL) -e RATE=$(RATE) -e PHASE_S=$(PHASE_S) $(if $(APP_URL),-e APP_URL=$(APP_URL)) k6/degrade.js

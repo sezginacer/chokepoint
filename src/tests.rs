@@ -1,0 +1,336 @@
+//! HTTP-level tests: the real router, driven in-process with a paused clock,
+//! so simulated latency costs no wall time and timings are exact.
+
+use super::*;
+use axum::body::to_bytes;
+use axum::http::Request;
+use tower::ServiceExt;
+
+fn state(yaml: &str) -> Arc<AppState> {
+    let cfg = serde_yaml::from_str::<Config>(yaml).unwrap().validate().unwrap();
+    new_state(cfg, None)
+}
+
+struct Resp {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: String,
+}
+
+impl Resp {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("not JSON ({e}): {}", self.body))
+    }
+}
+
+async fn call(st: &Arc<AppState>, method: &str, uri: &str, headers: &[(&str, &str)], body: &str) -> Resp {
+    let mut req = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = app(st.clone()).oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    Resp { status, headers, body: String::from_utf8(bytes.to_vec()).unwrap() }
+}
+
+async fn get(st: &Arc<AppState>, uri: &str) -> Resp {
+    call(st, "GET", uri, &[], "").await
+}
+
+fn spawn_get(st: &Arc<AppState>, uri: &'static str) -> tokio::task::JoinHandle<Resp> {
+    let st = st.clone();
+    tokio::spawn(async move { get(&st, uri).await })
+}
+
+async fn until(cond: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if cond() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("condition never became true");
+}
+
+fn counter(st: &AppState, name: &str) -> u64 {
+    st.metrics.counters().iter().find(|(k, _)| *k == name).unwrap().1
+}
+
+const SLOW_ONE_SLOT: &str = "
+capacity: { max_concurrency: 1, queue_size: 0, queue_timeout_ms: 100 }
+latency: { dist: fixed, ms: 1000 }
+errors: { error_rate: 0 }
+routes: [{ path: /slow }]
+";
+
+// ---------- routing ----------
+
+#[test]
+fn route_matching() {
+    let cfg = serde_yaml::from_str::<Config>(
+        "routes:
+           - { method: POST, path: /orders/:id }
+           - { method: '*', path: /orders/:id/items/:item }
+           - { path: /files/* }
+           - { path: /exact }",
+    )
+    .unwrap()
+    .validate()
+    .unwrap();
+    let find = |m: &str, p: &str| {
+        match_route(&cfg.routes, &Method::from_bytes(m.as_bytes()).unwrap(), p).map(|(r, ps)| (r.path.clone(), ps))
+    };
+
+    let (path, params) = find("post", "/orders/A%2042").unwrap();
+    assert_eq!(path, "/orders/:id");
+    assert_eq!(params, [("id".to_string(), "A 42".to_string())], "method is case-insensitive, params URL-decoded");
+    assert!(find("GET", "/orders/1").is_none(), "method must match");
+    assert_eq!(find("DELETE", "/orders/1/items/9").unwrap().1.len(), 2, "'*' matches any method");
+    assert_eq!(find("GET", "/files/a/b/c.txt").unwrap().0, "/files/*");
+    assert_eq!(find("GET", "/exact/").unwrap().0, "/exact", "trailing slash is ignored");
+    assert!(find("GET", "/exact/more").is_none());
+    assert!(find("GET", "/").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_path_is_404_and_counted() {
+    let st = state("routes: [{ path: /known }]");
+    let r = get(&st, "/unknown").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(counter(&st, "not_found"), 1);
+}
+
+// ---------- responses ----------
+
+#[tokio::test(start_paused = true)]
+async fn renders_templated_response() {
+    let st = state(
+        r#"
+latency: { dist: none }
+errors: { error_rate: 0 }
+routes:
+  - method: POST
+    path: /v1/orders/:id
+    status: 201
+    headers: { X-Tenant: "{{header.x-tenant | upper}}", X-Static: yes }
+    body: >-
+      {"id":"{{path.id}}","name":"{{body.customer.name}}","qty":{{body.items[0].qty | json}},
+       "page":"{{query.page | default:'1'}}","method":"{{method}}"}
+"#,
+    );
+    let r = call(
+        &st,
+        "POST",
+        "/v1/orders/42?x=1",
+        &[("x-tenant", "acme")],
+        r#"{"customer":{"name":"Ali \"V\""},"items":[{"qty":3}]}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(r.headers["x-tenant"], "ACME");
+    assert_eq!(r.headers["x-static"], "yes");
+    assert_eq!(r.headers["content-type"], "application/json");
+    assert_eq!(r.json(), serde_json::json!({"id":"42","name":"Ali \"V\"","qty":3,"page":"1","method":"POST"}));
+    assert_eq!(counter(&st, "ok"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_data_cannot_add_headers() {
+    let st = state(
+        "latency: { dist: none }\nerrors: { error_rate: 0 }\nroutes: [{ path: /h, headers: { X-Echo: '{{body.note}}' } }]",
+    );
+    let r = call(&st, "POST", "/h", &[], r#"{"note":"a\r\nSet-Cookie: x=1"}"#).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!r.headers.contains_key("x-echo"));
+    assert!(!r.headers.contains_key("set-cookie"));
+}
+
+// ---------- rate limit and capacity ----------
+
+#[tokio::test(start_paused = true)]
+async fn rate_limit_rejects_with_retry_after() {
+    let st = state(
+        "rate_limit: { rps: 0.001, burst: 1 }\nlatency: { dist: none }\nerrors: { error_rate: 0 }\nroutes: [{ path: /r }]",
+    );
+    assert_eq!(get(&st, "/r").await.status, StatusCode::OK);
+    let r = get(&st, "/r").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.headers["retry-after"], "1");
+    assert_eq!(counter(&st, "rejected_rate_limit"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_queue_is_rejected_immediately() {
+    let st = state(SLOW_ONE_SLOT);
+    let first = spawn_get(&st, "/slow");
+    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+
+    let r = get(&st, "/slow").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.body.contains("queue full"));
+    assert_eq!(counter(&st, "rejected_queue_full"), 1);
+
+    assert_eq!(first.await.unwrap().status, StatusCode::OK);
+    assert_eq!(st.gate.in_flight.load(SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_request_times_out() {
+    let st = state(SLOW_ONE_SLOT);
+    let mut cfg = (**st.cfg.load()).clone();
+    cfg.capacity.queue_size = 5;
+    st.cfg.store(Arc::new(cfg));
+
+    let first = spawn_get(&st, "/slow");
+    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+    let started = Instant::now();
+    let r = get(&st, "/slow").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.body.contains("queue timeout"));
+    assert_eq!(started.elapsed(), Duration::from_millis(100));
+    assert_eq!(first.await.unwrap().status, StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnecting_client_frees_its_slot() {
+    let st = state(SLOW_ONE_SLOT);
+    let first = spawn_get(&st, "/slow");
+    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+    first.abort();
+    until(|| st.gate.in_flight.load(SeqCst) == 0).await;
+    assert_eq!(get(&st, "/slow").await.status, StatusCode::OK);
+}
+
+// ---------- latency and faults ----------
+
+#[tokio::test(start_paused = true)]
+async fn latency_route_override_and_load_curve() {
+    let st = state(
+        "capacity: { max_concurrency: 0 }
+latency: { dist: fixed, ms: 1000 }
+load_curve: [{ above_inflight: 1, extra_ms: 500 }]
+errors: { error_rate: 0 }
+routes:
+  - { path: /fast, latency: { dist: fixed, ms: 50 } }
+  - { path: /slow }",
+    );
+    let t = Instant::now();
+    get(&st, "/fast").await;
+    assert_eq!(t.elapsed(), Duration::from_millis(50), "route latency overrides the global one");
+
+    let t = Instant::now();
+    get(&st, "/slow").await;
+    assert_eq!(t.elapsed(), Duration::from_millis(1000), "one in flight: no load penalty");
+
+    // second request arrives while the first holds a slot: 2 in flight > 1
+    let first = spawn_get(&st, "/slow");
+    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+    let t = Instant::now();
+    get(&st, "/slow").await;
+    assert_eq!(t.elapsed(), Duration::from_millis(1500));
+    first.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn injected_errors_and_hangs() {
+    let st = state(
+        r#"
+latency: { dist: fixed, ms: 20 }
+routes:
+  - { path: /err, errors: { error_rate: 1, error_status: 502, error_body: '{"e":1}' } }
+  - { path: /hang, errors: { hang_rate: 1, hang_ms: 5000 } }
+"#,
+    );
+    let r = get(&st, "/err").await;
+    assert_eq!((r.status, r.body.as_str()), (StatusCode::BAD_GATEWAY, r#"{"e":1}"#));
+    assert_eq!(counter(&st, "error_injected"), 1);
+
+    let t = Instant::now();
+    let r = get(&st, "/hang").await;
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(t.elapsed(), Duration::from_millis(5000));
+    assert_eq!(counter(&st, "hang_injected"), 1);
+}
+
+// ---------- admin API ----------
+
+#[tokio::test(start_paused = true)]
+async fn patch_put_and_get_config() {
+    let st = state("routes: [{ path: /a }]");
+
+    let r = call(&st, "PATCH", "/__admin/config", &[], r#"{"capacity":{"max_concurrency":7}}"#).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["capacity"]["max_concurrency"], 7);
+    assert_eq!(r.json()["capacity"]["queue_size"], 1000, "untouched fields keep their values");
+    assert_eq!(r.json()["routes"][0]["path"], "/a");
+
+    let r = call(&st, "PATCH", "/__admin/config", &[], "rate_limit:\n  rps: 5\n").await;
+    assert_eq!(r.status, StatusCode::OK, "YAML is accepted");
+    assert_eq!(get(&st, "/__admin/config").await.json()["rate_limit"]["rps"], 5.0);
+
+    let r = call(&st, "PUT", "/__admin/config", &[], "routes: [{ path: /b }]").await;
+    assert_eq!(r.status, StatusCode::OK);
+    let now = get(&st, "/__admin/config").await.json();
+    assert_eq!(now["capacity"]["max_concurrency"], 100, "PUT resets what it does not mention");
+    assert_eq!(now["routes"][0]["path"], "/b");
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_admin_changes_are_rejected_and_change_nothing() {
+    let st = state("routes: [{ path: /a }]");
+    let before = get(&st, "/__admin/config").await.body;
+    for (method, body) in [
+        ("PATCH", r#"{"errors":{"error_rate":3}}"#),
+        ("PATCH", r#"{"capacity":{"max_concurrncy":3}}"#),
+        ("PATCH", r#"{"routes":[{"path":"/x","body":"{{random.int(9, 1)}}"}]}"#),
+        ("PATCH", "{not json or yaml: ["),
+        ("PUT", "latency: { dist: warp }"),
+    ] {
+        let r = call(&st, method, "/__admin/config", &[], body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{method} {body}");
+        assert!(r.json()["error"].is_string());
+    }
+    assert_eq!(get(&st, "/__admin/config").await.body, before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reload_reads_the_config_file() {
+    let st = state("routes: [{ path: /a }]");
+    let r = call(&st, "POST", "/__admin/reload", &[], "").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "no file to reload");
+
+    let path = std::env::temp_dir().join(format!("chokepoint-test-{}.yaml", std::process::id()));
+    std::fs::write(&path, "capacity: { max_concurrency: 3 }").unwrap();
+    let st = new_state(load_file(&path).unwrap(), Some(path.clone()));
+    std::fs::write(&path, "capacity: { max_concurrency: 9 }").unwrap();
+    let r = call(&st, "POST", "/__admin/reload", &[], "").await;
+    assert_eq!(r.json()["capacity"]["max_concurrency"], 9);
+
+    std::fs::write(&path, "capacity: { max_concurrency: -1 }").unwrap();
+    let r = call(&st, "POST", "/__admin/reload", &[], "").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(get(&st, "/__admin/config").await.json()["capacity"]["max_concurrency"], 9);
+
+    std::fs::remove_file(&path).unwrap();
+    assert!(load_file(&path).unwrap_err().contains("cannot read"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stats_and_metrics() {
+    let st = state("latency: { dist: none }\nerrors: { error_rate: 0 }\nroutes: [{ path: /a }]");
+    get(&st, "/a").await;
+    get(&st, "/a").await;
+    get(&st, "/missing").await;
+
+    let s = get(&st, "/__admin/stats").await.json();
+    assert_eq!(s["in_flight"], 0);
+    assert_eq!(s["queued"], 0);
+    assert_eq!(s["requests"]["ok"], 2);
+    assert_eq!(s["requests"]["not_found"], 1);
+
+    let m = get(&st, "/metrics").await;
+    assert!(m.headers["content-type"].to_str().unwrap().starts_with("text/plain"));
+    assert!(m.body.contains("chokepoint_requests_total{outcome=\"ok\"} 2"));
+    assert!(m.body.contains("chokepoint_response_seconds_count 2"));
+}

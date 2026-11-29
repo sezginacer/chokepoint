@@ -252,3 +252,196 @@ impl Metrics {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Capacity, Config};
+    use std::sync::Arc;
+
+    fn cfg(max: usize, queue: usize, timeout_ms: u64) -> Arc<ArcSwap<Config>> {
+        let c = Config {
+            capacity: Capacity {
+                max_concurrency: max,
+                queue_size: queue,
+                queue_timeout_ms: timeout_ms,
+                reject_status: 503,
+            },
+            ..Config::default()
+        };
+        Arc::new(ArcSwap::from_pointee(c))
+    }
+
+    async fn until(cond: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if cond() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("condition never became true");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takes_free_slots_and_releases_them() {
+        let (gate, cfg) = (Gate::default(), cfg(2, 0, 100));
+        let (a, n1) = gate.acquire(&cfg).await.unwrap();
+        let (b, n2) = gate.acquire(&cfg).await.unwrap();
+        assert_eq!((n1, n2), (1, 2));
+        assert_eq!(gate.in_flight.load(SeqCst), 2);
+        drop((a, b));
+        assert_eq!(gate.in_flight.load(SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unlimited_when_max_is_zero() {
+        let (gate, cfg) = (Gate::default(), cfg(0, 0, 100));
+        let mut held = Vec::new();
+        for _ in 0..500 {
+            held.push(gate.acquire(&cfg).await.unwrap());
+        }
+        assert_eq!(gate.in_flight.load(SeqCst), 500);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejects_when_queue_is_full_and_serves_waiter_on_release() {
+        let (gate, cfg) = (Arc::new(Gate::default()), cfg(1, 1, 10_000));
+        let held = gate.acquire(&cfg).await.unwrap();
+        let waiter = {
+            let (gate, cfg) = (gate.clone(), cfg.clone());
+            tokio::spawn(async move { gate.acquire(&cfg).await.map(|(_, n)| n) })
+        };
+        until(|| gate.queued.load(SeqCst) == 1).await;
+        assert!(matches!(gate.acquire(&cfg).await, Err(GateError::QueueFull)));
+        assert_eq!(gate.queued.load(SeqCst), 1, "a rejected request must leave the queue");
+        drop(held);
+        assert_eq!(waiter.await.unwrap().unwrap(), 1);
+        assert_eq!(gate.queued.load(SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn times_out_in_the_queue() {
+        let (gate, cfg) = (Gate::default(), cfg(1, 5, 100));
+        let _held = gate.acquire(&cfg).await.unwrap();
+        let start = Instant::now();
+        assert!(matches!(gate.acquire(&cfg).await, Err(GateError::QueueTimeout)));
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        assert_eq!(gate.queued.load(SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_timeout_waits_until_a_slot_frees() {
+        let (gate, cfg) = (Arc::new(Gate::default()), cfg(1, 5, 0));
+        let held = gate.acquire(&cfg).await.unwrap();
+        let waiter = {
+            let (gate, cfg) = (gate.clone(), cfg.clone());
+            tokio::spawn(async move { gate.acquire(&cfg).await.is_ok() })
+        };
+        until(|| gate.queued.load(SeqCst) == 1).await;
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert!(!waiter.is_finished());
+        drop(held);
+        assert!(waiter.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn raising_capacity_wakes_waiters() {
+        let (gate, cfg) = (Arc::new(Gate::default()), cfg(1, 5, 10_000));
+        let _held = gate.acquire(&cfg).await.unwrap();
+        let waiter = {
+            let (gate, cfg) = (gate.clone(), cfg.clone());
+            tokio::spawn(async move { gate.acquire(&cfg).await.map(|(_, n)| n) })
+        };
+        until(|| gate.queued.load(SeqCst) == 1).await;
+        let mut bigger = (**cfg.load()).clone();
+        bigger.capacity.max_concurrency = 2;
+        cfg.store(Arc::new(bigger));
+        gate.wake_all();
+        assert_eq!(waiter.await.unwrap().unwrap(), 2);
+    }
+
+    #[test]
+    fn token_bucket() {
+        let off = RateLimit { rps: 0.0, burst: 0.0, status: 429 };
+        let b = TokenBucket::default();
+        assert!((0..1000).all(|_| b.try_take(&off)));
+
+        let slow = RateLimit { rps: 0.001, burst: 3.0, status: 429 };
+        let b = TokenBucket::default();
+        assert_eq!((0..10).filter(|_| b.try_take(&slow)).count(), 3, "burst is the bucket size");
+
+        let no_burst = RateLimit { rps: 0.001, burst: 0.0, status: 429 };
+        let b = TokenBucket::default();
+        assert_eq!((0..10).filter(|_| b.try_take(&no_burst)).count(), 1, "burst defaults to max(rps, 1)");
+    }
+
+    #[test]
+    fn token_bucket_refills() {
+        let rl = RateLimit { rps: 1000.0, burst: 1.0, status: 429 };
+        let b = TokenBucket::default();
+        assert!(b.try_take(&rl));
+        assert!(!b.try_take(&rl));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(b.try_take(&rl));
+    }
+
+    #[test]
+    fn latency_distributions() {
+        assert_eq!(sample_ms(&Latency::None), 0.0);
+        assert_eq!(sample_ms(&Latency::Fixed { ms: 7.0 }), 7.0);
+        assert_eq!(sample_ms(&Latency::Uniform { min_ms: 3.0, max_ms: 3.0 }), 3.0);
+        for _ in 0..1000 {
+            let u = sample_ms(&Latency::Uniform { min_ms: 10.0, max_ms: 20.0 });
+            assert!((10.0..=20.0).contains(&u));
+            assert!(sample_ms(&Latency::Normal { mean_ms: 1.0, stddev_ms: 50.0 }) >= 0.0, "never negative");
+        }
+
+        let mut v: Vec<f64> =
+            (0..20_000).map(|_| sample_ms(&Latency::Lognormal { median_ms: 40.0, p99_ms: 250.0 })).collect();
+        v.sort_by(f64::total_cmp);
+        let (median, p99) = (v[v.len() / 2], v[v.len() * 99 / 100]);
+        assert!((34.0..46.0).contains(&median), "median {median}");
+        assert!((190.0..320.0).contains(&p99), "p99 {p99}");
+        assert_eq!(sample_ms(&Latency::Lognormal { median_ms: 40.0, p99_ms: 40.0 }), 40.0);
+    }
+
+    #[test]
+    fn load_curve_uses_highest_passed_threshold() {
+        let curve = [LoadStep { above_inflight: 10, extra_ms: 5 }, LoadStep { above_inflight: 20, extra_ms: 50 }];
+        assert_eq!(load_extra_ms(&curve, 10), 0.0);
+        assert_eq!(load_extra_ms(&curve, 11), 5.0);
+        assert_eq!(load_extra_ms(&curve, 20), 5.0);
+        assert_eq!(load_extra_ms(&curve, 21), 50.0);
+        assert_eq!(load_extra_ms(&[], 999), 0.0);
+    }
+
+    #[test]
+    fn metrics_render() {
+        let m = Metrics::default();
+        m.ok.fetch_add(3, SeqCst);
+        m.rejected_rate_limit.fetch_add(1, SeqCst);
+        m.latency.observe(Duration::from_millis(3));
+        m.latency.observe(Duration::from_secs(2));
+        m.latency.observe(Duration::from_secs(500));
+        let gate = Gate::default();
+        gate.queued.fetch_add(4, SeqCst);
+        let out = m.render(&gate, &Config::default());
+
+        for line in [
+            "chokepoint_requests_total{outcome=\"ok\"} 3",
+            "chokepoint_requests_total{outcome=\"rejected_rate_limit\"} 1",
+            "chokepoint_queued 4",
+            "chokepoint_config_max_concurrency 100",
+            "chokepoint_response_seconds_bucket{le=\"0.001\"} 0",
+            "chokepoint_response_seconds_bucket{le=\"0.005\"} 1",
+            "chokepoint_response_seconds_bucket{le=\"2.5\"} 2",
+            "chokepoint_response_seconds_bucket{le=\"120\"} 2",
+            "chokepoint_response_seconds_bucket{le=\"+Inf\"} 3",
+            "chokepoint_response_seconds_count 3",
+            "chokepoint_response_seconds_sum 502.003",
+            "chokepoint_queue_wait_seconds_count 0",
+        ] {
+            assert!(out.lines().any(|l| l == line), "missing line: {line}\n{out}");
+        }
+    }
+}

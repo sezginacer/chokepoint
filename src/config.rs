@@ -258,3 +258,96 @@ pub fn merge(base: &mut serde_json::Value, patch: serde_json::Value) {
         (b, p) => *b = p,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn from_yaml(y: &str) -> Result<Config, String> {
+        serde_yaml::from_str::<Config>(y).map_err(|e| e.to_string()).and_then(Config::validate)
+    }
+
+    fn err(y: &str) -> String {
+        from_yaml(y).expect_err("should be rejected")
+    }
+
+    #[test]
+    fn defaults_and_example_config_are_valid() {
+        let c = Config::default().validate().unwrap();
+        assert_eq!(c.capacity.max_concurrency, 100);
+        let example = from_yaml(include_str!("../config.yaml")).unwrap();
+        assert_eq!(example.routes.len(), 3);
+        assert!(example.routes.iter().all(|r| r.compiled.is_some()));
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        let cases = [
+            ("errors: { error_rate: 1.5 }", "error_rate"),
+            ("errors: { hang_rate: -0.1 }", "hang_rate"),
+            ("errors: { error_rate: 0.6, hang_rate: 0.6 }", "must not exceed 1"),
+            ("errors: { error_status: 42 }", "error_status"),
+            ("capacity: { reject_status: 1000 }", "reject_status"),
+            ("rate_limit: { rps: -1 }", "negative"),
+            ("rate_limit: { status: 0 }", "rate_limit.status"),
+            ("latency: { dist: uniform, min_ms: 10, max_ms: 5 }", "invalid latency"),
+            ("latency: { dist: lognormal, median_ms: 50, p99_ms: 10 }", "invalid latency"),
+            ("latency: { dist: lognormal, median_ms: 0, p99_ms: 10 }", "invalid latency"),
+            ("latency: { dist: fixed, ms: -1 }", "invalid latency"),
+            ("latency: { dist: normal, mean_ms: 5, stddev_ms: -1 }", "invalid latency"),
+            ("routes: [{ path: nope }]", "must start with '/'"),
+            ("routes: [{ path: /a, status: 99 }]", "route status"),
+            ("routes: [{ path: /a, latency: { dist: fixed, ms: -5 } }]", "invalid latency"),
+            ("routes: [{ path: /a, errors: { error_rate: 2 } }]", "error_rate"),
+            ("routes: [{ path: /a, headers: { 'bad name': x } }]", "bad header name"),
+            ("routes: [{ path: /a, headers: { X-A: \"a\\nb\" } }]", "bad header value"),
+            ("routes: [{ path: /a, headers: { X-A: '{{nope}}' } }]", "route /a header X-A"),
+            ("routes: [{ path: /a/:id, body: '{{path.other}}' }]", "route /a/:id body"),
+            ("capacity: { max_concurrncy: 3 }", "unknown field"),
+            ("nonsense: true", "unknown field"),
+        ];
+        for (yaml, expected) in cases {
+            let e = err(yaml);
+            assert!(e.contains(expected), "{yaml}\n  expected '{expected}' in: {e}");
+        }
+    }
+
+    #[test]
+    fn sorts_load_curve_and_picks_escape_mode() {
+        let c = from_yaml(
+            "load_curve: [{ above_inflight: 50, extra_ms: 9 }, { above_inflight: 5, extra_ms: 1 }]\n\
+             routes:\n  - { path: /j }\n  - { path: /t, content_type: text/plain }\n  - { path: /p, content_type: application/problem+json }",
+        )
+        .unwrap();
+        assert_eq!(c.load_curve.iter().map(|s| s.above_inflight).collect::<Vec<_>>(), [5, 50]);
+        let modes: Vec<_> = c.routes.iter().map(|r| r.compiled.as_ref().unwrap().escape).collect();
+        assert_eq!(modes, [Escape::Json, Escape::None, Escape::Json]);
+    }
+
+    #[test]
+    fn compiles_templated_headers() {
+        let c = from_yaml("routes: [{ path: /a, headers: { X-Id: '{{uuid}}', X-Static: fixed } }]").unwrap();
+        let compiled = c.routes[0].compiled.as_ref().unwrap();
+        assert_eq!(compiled.headers.len(), 2);
+    }
+
+    #[test]
+    fn merge_patch() {
+        let mut base = serde_json::json!({ "a": { "b": 1, "c": 2 }, "list": [1, 2], "gone": true });
+        merge(&mut base, serde_json::json!({ "a": { "b": 10 }, "list": [3], "gone": null, "new": "x" }));
+        assert_eq!(base, serde_json::json!({ "a": { "b": 10, "c": 2 }, "list": [3], "new": "x" }));
+
+        let mut scalar = serde_json::json!(1);
+        merge(&mut scalar, serde_json::json!({ "k": 1 }));
+        assert_eq!(scalar, serde_json::json!({ "k": 1 }));
+    }
+
+    #[test]
+    fn serialises_without_compiled_state() {
+        let c = from_yaml("routes: [{ path: /a, body: '{{uuid}}' }]").unwrap();
+        let v = serde_json::to_value(&c).unwrap();
+        assert!(v["routes"][0].get("compiled").is_none());
+        let back: Config = serde_json::from_value(v).unwrap();
+        assert!(back.validate().is_ok());
+    }
+}

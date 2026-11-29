@@ -2,6 +2,8 @@ mod config;
 mod generators;
 mod sim;
 mod template;
+#[cfg(test)]
+mod tests;
 
 use arc_swap::ArcSwap;
 use axum::{
@@ -51,27 +53,32 @@ async fn main() {
         cfg.routes.len()
     );
 
-    let state = Arc::new(AppState {
-        cfg: ArcSwap::from_pointee(cfg),
-        gate: Gate::default(),
-        bucket: TokenBucket::default(),
-        metrics: Metrics::default(),
-        config_path,
-    });
-
-    let app = Router::new()
-        .route("/__admin/config", get(get_config).put(put_config).patch(patch_config))
-        .route("/__admin/reload", post(reload_config))
-        .route("/__admin/stats", get(stats))
-        .route("/metrics", get(metrics))
-        .fallback(handle)
-        .with_state(state);
-
+    let app = app(new_state(cfg, config_path));
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| {
         eprintln!("cannot listen on {listen}: {e}");
         std::process::exit(1);
     });
     axum::serve(listener, app).await.unwrap();
+}
+
+fn new_state(cfg: Config, config_path: Option<PathBuf>) -> Arc<AppState> {
+    Arc::new(AppState {
+        cfg: ArcSwap::from_pointee(cfg),
+        gate: Gate::default(),
+        bucket: TokenBucket::default(),
+        metrics: Metrics::default(),
+        config_path,
+    })
+}
+
+fn app(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/__admin/config", get(get_config).put(put_config).patch(patch_config))
+        .route("/__admin/reload", post(reload_config))
+        .route("/__admin/stats", get(stats))
+        .route("/metrics", get(metrics))
+        .fallback(handle)
+        .with_state(state)
 }
 
 // ---------- simulated service ----------
