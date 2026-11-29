@@ -149,7 +149,7 @@ pub fn sample_ms(l: &Latency) -> f64 {
         Latency::Fixed { ms } => ms,
         Latency::Uniform { min_ms, max_ms } => {
             if max_ms > min_ms {
-                rand::Rng::random_range(&mut rng, min_ms..=max_ms)
+                rand::RngExt::random_range(&mut rng, min_ms..=max_ms)
             } else {
                 min_ms
             }

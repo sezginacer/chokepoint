@@ -221,7 +221,7 @@ fn len_arg(v: &Value) -> Result<usize, String> {
 
 impl Gen {
     pub fn generate(&self) -> Value {
-        use rand::Rng;
+        use rand::RngExt;
         let mut rng = rand::rng();
         match self {
             Gen::Int { min, max } => Value::from(rng.random_range(*min..=*max)),
