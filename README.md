@@ -14,7 +14,7 @@ but with **capacity, queueing, latency and failures you control**, even mid-test
 ![Prometheus](https://img.shields.io/badge/metrics-Prometheus-e6522c?logo=prometheus&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Why](#-why) · [Quick start](#-quick-start) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Templates](#-response-templates) · [Live changes](#-change-it-while-the-test-runs) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Metrics](#-metrics)
+[Why](#-why) · [Quick start](#-quick-start) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Templates](#-response-templates) · [Per-route limits](#-per-route-limits) · [Live changes](#-change-it-while-the-test-runs) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Metrics](#-metrics)
 
 </div>
 
@@ -190,6 +190,7 @@ routes:
 | | `status`, `content_type` | `200`, `application/json` | The response status and type. A `json` content type turns on JSON escaping in templates |
 | | `headers`, `body` | none, `{}` | [Templates](#-response-templates) |
 | | `latency`, `errors` | global | Per-route overrides |
+| | `capacity`, `rate_limit` | none | The route's own limits, checked before the service-wide ones. See [Per-route limits](#-per-route-limits) |
 
 Response bodies and header values are templates; see [Response templates](#-response-templates).
 
@@ -281,6 +282,27 @@ Numbers and booleans render bare, so put them outside quotes. Strings render esc
 > - A header value that would contain a newline or other control character is dropped, so request data cannot add response headers.
 > - Nothing is executed: there is a fixed list of sources and filters, and body paths are plain lookups with a depth limit.
 
+## 🚥 Per-route limits
+
+A real service often has one slow endpoint with its own small pool, such as a payments call backed by a slower database, inside a larger shared pool. Give that route its own `capacity` and `rate_limit`:
+
+```yaml
+capacity: { max_concurrency: 50 }            # the whole service
+routes:
+  - method: POST
+    path: /v1/payments
+    capacity: { max_concurrency: 10, queue_size: 50, queue_timeout_ms: 1000 }
+    rate_limit: { rps: 100 }
+  - method: GET
+    path: /v1/customers/:id                  # only the service-wide limits
+```
+
+A request to a limited route passes the route's rate limit, then the service-wide one; then it takes a route slot, then a service slot. So `/v1/payments` never has more than 10 requests in progress, and those 10 still count toward the service's 50. While payments are saturated, other routes keep working as long as the service has room.
+
+Route rejections use the route's own `reject_status` and `status`, and are counted separately (`rejected_route_*`), so you can tell which limit was hit.
+
+Route counters survive config changes: a `PATCH` keeps the in-flight count, queue and rate-limit tokens of every route with the same method and path. Raising a route's `max_concurrency` lets its waiting requests in at once.
+
 ## 🔁 Change it while the test runs
 
 ```bash
@@ -366,12 +388,13 @@ If that is below the incoming rate, the queue built up during an outage never dr
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `chokepoint_requests_total{outcome}` | counter | `ok` · `error_injected` · `hang_injected` · `rejected_queue_full` · `rejected_queue_timeout` · `rejected_rate_limit` · `not_found` |
+| `chokepoint_requests_total{outcome}` | counter | `ok` · `error_injected` · `hang_injected` · `rejected_queue_full` · `rejected_queue_timeout` · `rejected_rate_limit` · `rejected_route_queue_full` · `rejected_route_queue_timeout` · `rejected_route_rate_limit` · `not_found` |
 | `chokepoint_in_flight` | gauge | Requests holding a slot |
 | `chokepoint_queued` | gauge | Requests waiting for a slot |
 | `chokepoint_response_seconds` | histogram | Arrival to response, for requests that got a slot |
 | `chokepoint_queue_wait_seconds` | histogram | Time spent waiting for a slot |
 | `chokepoint_config_*` | gauge | Current limits, so config changes show up on your graphs |
+| `chokepoint_route_in_flight{route}`, `chokepoint_route_queued{route}`, `chokepoint_route_config_max_concurrency{route}` | gauge | The same, for each route with its own limits. `route` is `METHOD /path` |
 
 Put these next to your app's own metrics on one dashboard. That is where cause and effect become visible. [`deploy/prometheus.yml`](deploy/prometheus.yml) has a commented-out job for adding your app.
 
@@ -383,7 +406,6 @@ Put these next to your app's own metrics on one dashboard. That is where cause a
 
 ## 🧭 Limitations
 
-- Capacity and rate limit apply to the whole service, not per route. Latency and faults can be set per route.
 - There are no network-level faults (connection resets, slow response bodies). For those, put [Toxiproxy](https://github.com/Shopify/toxiproxy) in front of chokepoint.
 - State lives in memory, in one process. Several instances behind a load balancer each have their own capacity and config.
 - The admin API has no authentication. Run chokepoint on a private network only; see [SECURITY.md](SECURITY.md).

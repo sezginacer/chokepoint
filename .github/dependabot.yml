@@ -12,6 +12,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Pinned on purpose: the MSRV job must keep testing Rust 1.85.
+      - dependency-name: dtolnay/rust-toolchain
 
   - package-ecosystem: docker
     directory: /

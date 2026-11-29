@@ -70,6 +70,9 @@ routes:
     # this route is slower and fails more often
     latency: { dist: lognormal, median_ms: 120, p99_ms: 900 }
     errors: { error_rate: 0.03, error_status: 502 }
+    # and has its own, smaller pool inside the service-wide one
+    capacity: { max_concurrency: 10, queue_size: 50, queue_timeout_ms: 1000 }
+    rate_limit: { rps: 100 }
 
   - method: GET
     path: /health

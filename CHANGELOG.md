@@ -10,6 +10,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Response templates: path, query, header and JSON or form body fields with
   `{{ source | filter }}`, compiled at config load and escaped by default.
 - Templated response header values.
+- Per-route `capacity` and `rate_limit`, checked before the service-wide limits, with
+  separate rejection counters, per-route gauges and state that survives config changes.
 - Template generators with arguments: `random.int`, `random.float`, `random.bool`,
   `random.string`, `random.hex`, `random.digits`, `random.uuid`, `random.pick`, `seq`,
   `now.ms`, `now.s` and `now.iso` with an offset.

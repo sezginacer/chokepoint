@@ -93,14 +93,39 @@ async fn handle(State(st): St, method: Method, uri: Uri, headers: HeaderMap, bod
         return json(StatusCode::NOT_FOUND, r#"{"error":"no route configured for this path"}"#);
     };
 
+    // Route limits first, then the service-wide ones: a route's own pool sits inside the service.
+    let rs = route.state.clone();
+    if let Some(rl) = &route.rate_limit {
+        if !rs.bucket.try_take(rl) {
+            m.rejected_route_rate_limit.fetch_add(1, SeqCst);
+            return rate_limited(rl.status, "route rate limit exceeded");
+        }
+    }
     if !st.bucket.try_take(&cfg.rate_limit) {
         m.rejected_rate_limit.fetch_add(1, SeqCst);
-        let mut r = json(status(cfg.rate_limit.status), r#"{"error":"rate limit exceeded"}"#);
-        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-        return r;
+        return rate_limited(cfg.rate_limit.status, "rate limit exceeded");
     }
 
-    let (_permit, in_flight) = match st.gate.acquire(&st.cfg).await {
+    let _route_permit = match &route.capacity {
+        None => None,
+        Some(cap) => match rs.gate.acquire(cap, || rs.max_concurrency.load(SeqCst)).await {
+            Ok((p, _)) => Some(p),
+            Err(e) => {
+                let (counter, msg) = match e {
+                    GateError::QueueFull => {
+                        (&m.rejected_route_queue_full, r#"{"error":"route over capacity: queue full"}"#)
+                    }
+                    GateError::QueueTimeout => {
+                        (&m.rejected_route_queue_timeout, r#"{"error":"route over capacity: queue timeout"}"#)
+                    }
+                };
+                counter.fetch_add(1, SeqCst);
+                return json(status(cap.reject_status), msg);
+            }
+        },
+    };
+
+    let (_permit, in_flight) = match st.gate.acquire(&cfg.capacity, || st.cfg.load().capacity.max_concurrency).await {
         Ok(p) => p,
         Err(e) => {
             let (counter, msg) = match e {
@@ -188,13 +213,20 @@ fn status(code: u16) -> StatusCode {
     StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+fn rate_limited(code: u16, msg: &str) -> Response {
+    let mut r = json(status(code), &serde_json::json!({ "error": msg }).to_string());
+    r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    r
+}
+
 fn json(code: StatusCode, body: &str) -> Response {
     (code, [(header::CONTENT_TYPE, "application/json")], body.to_string()).into_response()
 }
 
 // ---------- admin ----------
 
-fn apply(st: &AppState, new: Config, how: &str) -> Response {
+fn apply(st: &AppState, mut new: Config, how: &str) -> Response {
+    new.carry_over_route_state(&st.cfg.load());
     println!(
         "config {how}: max_concurrency={} queue_size={} queue_timeout_ms={} rate_limit_rps={} load_steps={} routes={}",
         new.capacity.max_concurrency,
@@ -205,7 +237,11 @@ fn apply(st: &AppState, new: Config, how: &str) -> Response {
         new.routes.len()
     );
     st.cfg.store(Arc::new(new));
-    st.gate.wake_all(); // waiters re-check against the new limit
+    // waiters re-check against the new limits
+    st.gate.wake_all();
+    for r in &st.cfg.load().routes {
+        r.state.gate.wake_all();
+    }
     Json(&**st.cfg.load()).into_response()
 }
 
@@ -252,10 +288,22 @@ async fn reload_config(State(st): St) -> Response {
 async fn stats(State(st): St) -> Response {
     let counters: serde_json::Map<_, _> =
         st.metrics.counters().iter().map(|(k, v)| (k.to_string(), (*v).into())).collect();
+    let routes: serde_json::Map<_, _> = st
+        .cfg
+        .load()
+        .routes
+        .iter()
+        .filter(|r| r.has_limits())
+        .map(|r| {
+            let g = &r.state.gate;
+            (r.key(), serde_json::json!({ "in_flight": g.in_flight.load(SeqCst), "queued": g.queued.load(SeqCst) }))
+        })
+        .collect();
     Json(serde_json::json!({
         "in_flight": st.gate.in_flight.load(SeqCst),
         "queued": st.gate.queued.load(SeqCst),
         "requests": counters,
+        "routes": routes,
     }))
     .into_response()
 }

@@ -2,8 +2,7 @@
 //! a concurrency gate with a bounded queue, a token-bucket rate limiter,
 //! latency sampling, and Prometheus metrics.
 
-use crate::config::{Config, Latency, LoadStep, RateLimit};
-use arc_swap::ArcSwap;
+use crate::config::{Capacity, Config, Latency, LoadStep, RateLimit};
 use rand_distr::{Distribution, LogNormal, Normal};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -19,7 +18,7 @@ pub enum GateError {
     QueueTimeout,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Gate {
     pub in_flight: AtomicUsize,
     pub queued: AtomicUsize,
@@ -59,10 +58,14 @@ impl Gate {
         }
     }
 
-    /// Waits for a slot. Reads the limits live, so admin changes apply to waiting requests too.
-    pub async fn acquire(&self, cfg: &ArcSwap<Config>) -> Result<(Permit<'_>, usize), GateError> {
-        let cap = cfg.load().capacity.clone();
-        if let Some(n) = self.try_take(cap.max_concurrency) {
+    /// Waits for a slot. Queue size and timeout come from `cap`; the slot count is read
+    /// through `live_max` on every try, so a raised limit also frees requests already waiting.
+    pub async fn acquire(
+        &self,
+        cap: &Capacity,
+        live_max: impl Fn() -> usize,
+    ) -> Result<(Permit<'_>, usize), GateError> {
+        if let Some(n) = self.try_take(live_max()) {
             return Ok((Permit(self), n));
         }
 
@@ -77,7 +80,7 @@ impl Gate {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable(); // register before checking, so no wake-up is missed
-            if let Some(n) = self.try_take(cfg.load().capacity.max_concurrency) {
+            if let Some(n) = self.try_take(live_max()) {
                 return Ok((Permit(self), n));
             }
             match deadline {
@@ -97,8 +100,18 @@ impl Gate {
     }
 }
 
+/// Limits of one route. Kept across config changes (matched by method and path),
+/// so a PATCH does not reset the count of requests already in flight.
+#[derive(Debug, Default)]
+pub struct RouteState {
+    pub gate: Gate,
+    pub bucket: TokenBucket,
+    pub max_concurrency: AtomicUsize,
+}
+
 // ---------- rate limit ----------
 
+#[derive(Debug)]
 pub struct TokenBucket(Mutex<(f64, std::time::Instant)>);
 
 impl Default for TokenBucket {
@@ -161,6 +174,9 @@ pub fn load_extra_ms(curve: &[LoadStep], in_flight: usize) -> f64 {
 
 // ---------- metrics ----------
 
+/// Name, help text and how to read the value from a route.
+type RouteGauge = (&'static str, &'static str, fn(&crate::config::Route) -> f64);
+
 const BUCKETS_S: [f64; 15] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0];
 
 #[derive(Default)]
@@ -200,6 +216,9 @@ pub struct Metrics {
     pub rejected_queue_full: AtomicU64,
     pub rejected_queue_timeout: AtomicU64,
     pub rejected_rate_limit: AtomicU64,
+    pub rejected_route_queue_full: AtomicU64,
+    pub rejected_route_queue_timeout: AtomicU64,
+    pub rejected_route_rate_limit: AtomicU64,
     pub not_found: AtomicU64,
     /// Time from arrival to response, for requests that got a slot.
     pub latency: Histogram,
@@ -208,7 +227,7 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn counters(&self) -> [(&'static str, u64); 7] {
+    pub fn counters(&self) -> [(&'static str, u64); 10] {
         [
             ("ok", self.ok.load(SeqCst)),
             ("error_injected", self.error_injected.load(SeqCst)),
@@ -216,6 +235,9 @@ impl Metrics {
             ("rejected_queue_full", self.rejected_queue_full.load(SeqCst)),
             ("rejected_queue_timeout", self.rejected_queue_timeout.load(SeqCst)),
             ("rejected_rate_limit", self.rejected_rate_limit.load(SeqCst)),
+            ("rejected_route_queue_full", self.rejected_route_queue_full.load(SeqCst)),
+            ("rejected_route_queue_timeout", self.rejected_route_queue_timeout.load(SeqCst)),
+            ("rejected_route_rate_limit", self.rejected_route_rate_limit.load(SeqCst)),
             ("not_found", self.not_found.load(SeqCst)),
         ]
     }
@@ -243,6 +265,27 @@ impl Metrics {
         for (name, help, v) in gauges {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}");
         }
+        let limited: Vec<_> = cfg.routes.iter().filter(|r| r.has_limits()).collect();
+        if !limited.is_empty() {
+            let route_gauges: [RouteGauge; 3] = [
+                ("chokepoint_route_in_flight", "Requests holding one of the route's own slots.", |r| {
+                    r.state.gate.in_flight.load(SeqCst) as f64
+                }),
+                ("chokepoint_route_queued", "Requests waiting for one of the route's own slots.", |r| {
+                    r.state.gate.queued.load(SeqCst) as f64
+                }),
+                ("chokepoint_route_config_max_concurrency", "Route slot count (0 = unlimited or none).", |r| {
+                    r.state.max_concurrency.load(SeqCst) as f64
+                }),
+            ];
+            for (name, help, value) in route_gauges {
+                let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
+                for r in &limited {
+                    let label = r.key().replace('\\', "\\\\").replace('"', "\\\"");
+                    let _ = writeln!(out, "{name}{{route=\"{label}\"}} {}", value(r));
+                }
+            }
+        }
         self.latency.render(
             "chokepoint_response_seconds",
             "Arrival to response, for requests that got a slot.",
@@ -256,7 +299,7 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Capacity, Config};
+    use arc_swap::ArcSwap;
     use std::sync::Arc;
 
     fn cfg(max: usize, queue: usize, timeout_ms: u64) -> Arc<ArcSwap<Config>> {
@@ -272,6 +315,11 @@ mod tests {
         Arc::new(ArcSwap::from_pointee(c))
     }
 
+    async fn acquire<'a>(gate: &'a Gate, cfg: &ArcSwap<Config>) -> Result<(Permit<'a>, usize), GateError> {
+        let cap = cfg.load().capacity.clone();
+        gate.acquire(&cap, || cfg.load().capacity.max_concurrency).await
+    }
+
     async fn until(cond: impl Fn() -> bool) {
         for _ in 0..1000 {
             if cond() {
@@ -285,8 +333,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn takes_free_slots_and_releases_them() {
         let (gate, cfg) = (Gate::default(), cfg(2, 0, 100));
-        let (a, n1) = gate.acquire(&cfg).await.unwrap();
-        let (b, n2) = gate.acquire(&cfg).await.unwrap();
+        let (a, n1) = acquire(&gate, &cfg).await.unwrap();
+        let (b, n2) = acquire(&gate, &cfg).await.unwrap();
         assert_eq!((n1, n2), (1, 2));
         assert_eq!(gate.in_flight.load(SeqCst), 2);
         drop((a, b));
@@ -298,7 +346,7 @@ mod tests {
         let (gate, cfg) = (Gate::default(), cfg(0, 0, 100));
         let mut held = Vec::new();
         for _ in 0..500 {
-            held.push(gate.acquire(&cfg).await.unwrap());
+            held.push(acquire(&gate, &cfg).await.unwrap());
         }
         assert_eq!(gate.in_flight.load(SeqCst), 500);
     }
@@ -306,13 +354,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn rejects_when_queue_is_full_and_serves_waiter_on_release() {
         let (gate, cfg) = (Arc::new(Gate::default()), cfg(1, 1, 10_000));
-        let held = gate.acquire(&cfg).await.unwrap();
+        let held = acquire(&gate, &cfg).await.unwrap();
         let waiter = {
             let (gate, cfg) = (gate.clone(), cfg.clone());
-            tokio::spawn(async move { gate.acquire(&cfg).await.map(|(_, n)| n) })
+            tokio::spawn(async move { acquire(&gate, &cfg).await.map(|(_, n)| n) })
         };
         until(|| gate.queued.load(SeqCst) == 1).await;
-        assert!(matches!(gate.acquire(&cfg).await, Err(GateError::QueueFull)));
+        assert!(matches!(acquire(&gate, &cfg).await, Err(GateError::QueueFull)));
         assert_eq!(gate.queued.load(SeqCst), 1, "a rejected request must leave the queue");
         drop(held);
         assert_eq!(waiter.await.unwrap().unwrap(), 1);
@@ -322,9 +370,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn times_out_in_the_queue() {
         let (gate, cfg) = (Gate::default(), cfg(1, 5, 100));
-        let _held = gate.acquire(&cfg).await.unwrap();
+        let _held = acquire(&gate, &cfg).await.unwrap();
         let start = Instant::now();
-        assert!(matches!(gate.acquire(&cfg).await, Err(GateError::QueueTimeout)));
+        assert!(matches!(acquire(&gate, &cfg).await, Err(GateError::QueueTimeout)));
         assert_eq!(start.elapsed(), Duration::from_millis(100));
         assert_eq!(gate.queued.load(SeqCst), 0);
     }
@@ -332,10 +380,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn zero_timeout_waits_until_a_slot_frees() {
         let (gate, cfg) = (Arc::new(Gate::default()), cfg(1, 5, 0));
-        let held = gate.acquire(&cfg).await.unwrap();
+        let held = acquire(&gate, &cfg).await.unwrap();
         let waiter = {
             let (gate, cfg) = (gate.clone(), cfg.clone());
-            tokio::spawn(async move { gate.acquire(&cfg).await.is_ok() })
+            tokio::spawn(async move { acquire(&gate, &cfg).await.is_ok() })
         };
         until(|| gate.queued.load(SeqCst) == 1).await;
         tokio::time::advance(Duration::from_secs(3600)).await;
@@ -347,10 +395,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn raising_capacity_wakes_waiters() {
         let (gate, cfg) = (Arc::new(Gate::default()), cfg(1, 5, 10_000));
-        let _held = gate.acquire(&cfg).await.unwrap();
+        let _held = acquire(&gate, &cfg).await.unwrap();
         let waiter = {
             let (gate, cfg) = (gate.clone(), cfg.clone());
-            tokio::spawn(async move { gate.acquire(&cfg).await.map(|(_, n)| n) })
+            tokio::spawn(async move { acquire(&gate, &cfg).await.map(|(_, n)| n) })
         };
         until(|| gate.queued.load(SeqCst) == 1).await;
         let mut bigger = (**cfg.load()).clone();

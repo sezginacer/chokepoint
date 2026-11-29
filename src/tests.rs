@@ -334,3 +334,110 @@ async fn stats_and_metrics() {
     assert!(m.body.contains("chokepoint_requests_total{outcome=\"ok\"} 2"));
     assert!(m.body.contains("chokepoint_response_seconds_count 2"));
 }
+
+// ---------- per-route limits ----------
+
+const ROUTE_LIMITS: &str = "
+capacity: { max_concurrency: 10 }
+latency: { dist: fixed, ms: 1000 }
+errors: { error_rate: 0 }
+routes:
+  - { path: /pay, capacity: { max_concurrency: 1, queue_size: 0 } }
+  - { path: /search, latency: { dist: none }, rate_limit: { rps: 0.001, burst: 1, status: 503 } }
+  - { path: /other }
+";
+
+#[tokio::test(start_paused = true)]
+async fn route_capacity_is_its_own_pool() {
+    let st = state(ROUTE_LIMITS);
+    let first = spawn_get(&st, "/pay");
+    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+
+    let r = get(&st, "/pay").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.body.contains("route over capacity: queue full"));
+    assert_eq!(counter(&st, "rejected_route_queue_full"), 1);
+    assert_eq!(counter(&st, "rejected_queue_full"), 0, "the service-wide pool still has room");
+
+    assert_eq!(get(&st, "/other").await.status, StatusCode::OK, "other routes are not affected");
+    assert_eq!(first.await.unwrap().status, StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_slots_also_count_against_the_service() {
+    let st = state(
+        "capacity: { max_concurrency: 1, queue_size: 0 }
+latency: { dist: fixed, ms: 1000 }
+errors: { error_rate: 0 }
+routes:
+  - { path: /pay, capacity: { max_concurrency: 5 } }
+  - { path: /other }",
+    );
+    let first = spawn_get(&st, "/pay");
+    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+    let r = get(&st, "/other").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(counter(&st, "rejected_queue_full"), 1);
+    first.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_rate_limit_is_separate() {
+    let st = state(ROUTE_LIMITS);
+    assert_eq!(get(&st, "/search").await.status, StatusCode::OK);
+    let r = get(&st, "/search").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "route status is used");
+    assert_eq!(r.headers["retry-after"], "1");
+    assert_eq!(r.json()["error"], "route rate limit exceeded");
+    assert_eq!(counter(&st, "rejected_route_rate_limit"), 1);
+    assert_eq!(get(&st, "/other").await.status, StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn patch_keeps_route_counts_and_raising_the_limit_frees_waiters() {
+    let st = state(
+        "latency: { dist: fixed, ms: 1000 }
+errors: { error_rate: 0 }
+routes:
+  - { path: /pay, capacity: { max_concurrency: 1, queue_size: 5, queue_timeout_ms: 0 } }",
+    );
+    let first = spawn_get(&st, "/pay");
+    let route = || st.cfg.load().routes[0].state.clone();
+    until(|| route().gate.in_flight.load(SeqCst) == 1).await;
+
+    // an unrelated change must not reset the route's in-flight count
+    let r = call(&st, "PATCH", "/__admin/config", &[], r#"{"latency":{"dist":"fixed","ms":2000}}"#).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(route().gate.in_flight.load(SeqCst), 1);
+
+    let second = spawn_get(&st, "/pay");
+    until(|| route().gate.queued.load(SeqCst) == 1).await;
+
+    // raising the route's limit lets the waiting request in, while the first still runs
+    let patch = r#"{"routes":[{"path":"/pay","capacity":{"max_concurrency":2,"queue_size":5,"queue_timeout_ms":0}}]}"#;
+    assert_eq!(call(&st, "PATCH", "/__admin/config", &[], patch).await.status, StatusCode::OK);
+    until(|| route().gate.in_flight.load(SeqCst) == 2).await;
+    assert!(!first.is_finished());
+
+    assert_eq!(first.await.unwrap().status, StatusCode::OK);
+    assert_eq!(second.await.unwrap().status, StatusCode::OK);
+    assert_eq!(route().gate.in_flight.load(SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_limits_in_stats_and_metrics() {
+    let st = state(ROUTE_LIMITS);
+    let first = spawn_get(&st, "/pay");
+    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+
+    let s = get(&st, "/__admin/stats").await.json();
+    assert_eq!(s["routes"]["* /pay"]["in_flight"], 1);
+    assert_eq!(s["routes"]["* /search"]["queued"], 0);
+    assert!(s["routes"].get("* /other").is_none(), "routes without limits are not listed");
+
+    let m = get(&st, "/metrics").await.body;
+    assert!(m.contains("chokepoint_route_in_flight{route=\"* /pay\"} 1"), "{m}");
+    assert!(m.contains("chokepoint_route_config_max_concurrency{route=\"* /pay\"} 1"));
+    assert!(m.contains("chokepoint_requests_total{outcome=\"rejected_route_rate_limit\"} 0"));
+    first.await.unwrap();
+}

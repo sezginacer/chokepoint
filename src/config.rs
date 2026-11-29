@@ -1,8 +1,10 @@
+use crate::sim::RouteState;
 use crate::template::{Escape, Template};
 use axum::http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 
 /// Whole service configuration. Every field has a default, so a config file
 /// (or a PATCH body) only needs to mention what it changes.
@@ -146,9 +148,27 @@ pub struct Route {
     pub body: String,
     pub latency: Option<Latency>,
     pub errors: Option<Errors>,
+    /// This route's own slots and queue, checked before the service-wide ones.
+    pub capacity: Option<Capacity>,
+    /// This route's own rate limit, checked before the service-wide one.
+    pub rate_limit: Option<RateLimit>,
     /// Built by `Config::validate`.
     #[serde(skip)]
     pub compiled: Option<Arc<CompiledRoute>>,
+    /// Live counters for `capacity` and `rate_limit`, see `Config::carry_over_route_state`.
+    #[serde(skip)]
+    pub state: Arc<RouteState>,
+}
+
+impl Route {
+    /// Identifies a route across config changes: method and path, e.g. `POST /v1/payments`.
+    pub fn key(&self) -> String {
+        format!("{} {}", self.method.as_deref().unwrap_or("*").to_ascii_uppercase(), self.path)
+    }
+
+    pub fn has_limits(&self) -> bool {
+        self.capacity.is_some() || self.rate_limit.as_ref().is_some_and(|r| r.rps > 0.0)
+    }
 }
 
 #[derive(Debug)]
@@ -169,7 +189,10 @@ impl Default for Route {
             body: "{}".into(),
             latency: None,
             errors: None,
+            capacity: None,
+            rate_limit: None,
             compiled: None,
+            state: Arc::default(),
         }
     }
 }
@@ -218,6 +241,16 @@ impl Config {
                 return Err(format!("route path must start with '/': {}", r.path));
             }
             check_status("route status", r.status)?;
+            if let Some(c) = &r.capacity {
+                check_status("route capacity.reject_status", c.reject_status)?;
+            }
+            if let Some(rl) = &r.rate_limit {
+                check_status("route rate_limit.status", rl.status)?;
+                if rl.rps < 0.0 || rl.burst < 0.0 {
+                    return Err(format!("route {} rate_limit values must not be negative", r.path));
+                }
+            }
+            r.state.max_concurrency.store(r.capacity.as_ref().map_or(0, |c| c.max_concurrency), SeqCst);
             if let Some(l) = &r.latency {
                 check_latency(l)?;
             }
@@ -240,6 +273,21 @@ impl Config {
         }
         self.load_curve.sort_by_key(|s| s.above_inflight);
         Ok(self)
+    }
+}
+
+impl Config {
+    /// Gives each route the live state of the same route (same `key`) in `old`, so that
+    /// in-flight counts, queues and rate-limit tokens survive a config change. New
+    /// limits take effect at once, also for requests already waiting.
+    pub fn carry_over_route_state(&mut self, old: &Config) {
+        for r in &mut self.routes {
+            let key = r.key();
+            if let Some(o) = old.routes.iter().find(|o| o.key() == key) {
+                r.state = o.state.clone();
+            }
+            r.state.max_concurrency.store(r.capacity.as_ref().map_or(0, |c| c.max_concurrency), SeqCst);
+        }
     }
 }
 
@@ -349,5 +397,42 @@ mod tests {
         assert!(v["routes"][0].get("compiled").is_none());
         let back: Config = serde_json::from_value(v).unwrap();
         assert!(back.validate().is_ok());
+    }
+
+    #[test]
+    fn route_limits() {
+        for (yaml, expected) in [
+            ("routes: [{ path: /a, capacity: { reject_status: 7 } }]", "route capacity.reject_status"),
+            ("routes: [{ path: /a, rate_limit: { status: 7 } }]", "route rate_limit.status"),
+            ("routes: [{ path: /a, rate_limit: { rps: -1 } }]", "must not be negative"),
+            ("routes: [{ path: /a, capacity: { slots: 1 } }]", "unknown field"),
+        ] {
+            let e = err(yaml);
+            assert!(e.contains(expected), "{yaml}\n  expected '{expected}' in: {e}");
+        }
+        let c = from_yaml(
+            "routes:
+               - { method: post, path: /a, capacity: { max_concurrency: 4 } }
+               - { path: /b, rate_limit: { rps: 0 } }
+               - { path: /c, rate_limit: { rps: 5 } }",
+        )
+        .unwrap();
+        assert_eq!(c.routes[0].key(), "POST /a");
+        assert_eq!(c.routes[1].key(), "* /b");
+        assert_eq!(c.routes.iter().map(Route::has_limits).collect::<Vec<_>>(), [true, false, true]);
+        assert_eq!(c.routes[0].state.max_concurrency.load(SeqCst), 4);
+    }
+
+    #[test]
+    fn carry_over_route_state() {
+        let old = from_yaml("routes: [{ path: /a, capacity: { max_concurrency: 1 } }, { path: /gone }]").unwrap();
+        old.routes[0].state.gate.in_flight.store(1, SeqCst);
+        let mut new =
+            from_yaml("routes: [{ path: /a, capacity: { max_concurrency: 3 } }, { method: GET, path: /a }]").unwrap();
+        new.carry_over_route_state(&old);
+        assert!(Arc::ptr_eq(&new.routes[0].state, &old.routes[0].state), "same key keeps its state");
+        assert_eq!(new.routes[0].state.gate.in_flight.load(SeqCst), 1);
+        assert_eq!(new.routes[0].state.max_concurrency.load(SeqCst), 3, "new limit applies");
+        assert!(!Arc::ptr_eq(&new.routes[1].state, &old.routes[0].state), "GET /a is another route");
     }
 }
