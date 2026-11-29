@@ -42,18 +42,27 @@ errors:
   hang_ms: 30000
 
 # The first matching route wins. ":name" captures a path segment, a trailing "*" matches the rest.
-# Body placeholders: {{<param>}} {{method}} {{path}} {{query}} {{req_body}} {{now_ms}} {{rand}}
+# Bodies and header values are templates: {{ source | filter }}
+#   sources: path.<name>  query.<name>  header.<name>  body.<field>.<field>[0]  body
+#            method  path  query  now_ms  rand  uuid
+#   filters: json  default:<value>  upper  lower  raw
+# In JSON responses, strings are escaped for use inside "...". Outside quotes, add | json.
+# See the README for details.
 routes:
   - method: GET
     path: /v1/customers/:id
-    body: '{"id":"{{id}}","name":"Test Customer","status":"ACTIVE","fetchedAt":{{now_ms}}}'
+    body: '{"id":"{{path.id}}","name":"Test Customer","status":"ACTIVE","include":"{{query.include}}","fetchedAt":{{now_ms}}}'
 
   - method: POST
     path: /v1/payments
     status: 201
     headers:
-      X-Request-Id: "{{rand}}"
-    body: '{"paymentId":"{{rand}}","status":"APPROVED","request":{{req_body}}}'
+      X-Request-Id: "{{header.x-request-id | default:'generated'}}"
+    body: >-
+      {"paymentId":"{{uuid}}","status":"APPROVED",
+      "orderId":"{{body.orderId}}","amount":{{body.amount | default:0 | json}},
+      "currency":"{{body.currency | default:'TRY' | upper}}",
+      "firstItem":{{body.items[0] | json}}}
     # this route is slower and fails more often
     latency: { dist: lognormal, median_ms: 120, p99_ms: 900 }
     errors: { error_rate: 0.03, error_status: 502 }

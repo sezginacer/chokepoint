@@ -1,0 +1,488 @@
+//! Response templates.
+//!
+//! A template is text with `{{ source | filter | ... }}` expressions, for example
+//! `{"id":"{{path.id}}","total":{{body.order.total | default:0 | json}}}`.
+//!
+//! Safety:
+//! - Templates are parsed once, when the config is loaded. Syntax errors and unknown
+//!   sources are config errors, not runtime surprises.
+//! - Rendering is a single pass. Values taken from the request are never parsed as
+//!   templates themselves, so a client cannot inject `{{...}}`.
+//! - In JSON responses, string values are JSON-escaped by default, so quotes or
+//!   backslashes in the request cannot break out of the string they are placed in.
+//! - Nothing is executed: sources are a fixed list, filters are a fixed list,
+//!   and paths into the body are plain key/index lookups with a depth limit.
+
+use axum::http::HeaderMap;
+use serde_json::{Map, Value};
+use std::cell::OnceCell;
+
+const MAX_EXPR_LEN: usize = 512;
+const MAX_PATH_DEPTH: usize = 32;
+
+/// How plain string values are written out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Escape {
+    /// Escape for use inside a JSON string literal.
+    Json,
+    /// Write as is (response headers, non-JSON bodies).
+    None,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Template {
+    segs: Vec<Seg>,
+}
+
+#[derive(Debug, Clone)]
+enum Seg {
+    Lit(String),
+    Expr { src: Source, filters: Vec<Filter> },
+}
+
+#[derive(Debug, Clone)]
+enum Source {
+    Method,
+    Path,
+    Query,
+    NowMs,
+    Rand,
+    Uuid,
+    BodyRaw,
+    PathParam(String),
+    QueryParam(String),
+    Header(String),
+    Body(Vec<Step>),
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Key(String),
+    Index(usize),
+}
+
+#[derive(Debug, Clone)]
+enum Filter {
+    Json,
+    Raw,
+    Upper,
+    Lower,
+    Default(Value),
+}
+
+// ---------- compiling ----------
+
+impl Template {
+    /// `path_params` are the `:name` segments of the route, so `{{path.name}}` can be checked now.
+    pub fn compile(text: &str, path_params: &[&str]) -> Result<Self, String> {
+        let mut segs = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find("{{") {
+            if start > 0 {
+                segs.push(Seg::Lit(rest[..start].to_string()));
+            }
+            let after = &rest[start + 2..];
+            let end = after.find("}}").ok_or_else(|| "a '{{' is never closed with '}}'".to_string())?;
+            let inner = after[..end].trim();
+            segs.push(parse_expr(inner, path_params).map_err(|e| format!("in {{{{{inner}}}}}: {e}"))?);
+            rest = &after[end + 2..];
+        }
+        if !rest.is_empty() {
+            segs.push(Seg::Lit(rest.to_string()));
+        }
+        Ok(Self { segs })
+    }
+
+    pub fn is_static(&self) -> bool {
+        self.segs.iter().all(|s| matches!(s, Seg::Lit(_)))
+    }
+}
+
+fn parse_expr(inner: &str, path_params: &[&str]) -> Result<Seg, String> {
+    if inner.is_empty() {
+        return Err("empty expression".into());
+    }
+    if inner.len() > MAX_EXPR_LEN {
+        return Err("expression is too long".into());
+    }
+    let mut parts = split_pipes(inner)?.into_iter();
+    let src = parse_source(parts.next().unwrap_or_default().trim(), path_params)?;
+    let filters = parts.map(|f| parse_filter(f.trim())).collect::<Result<_, _>>()?;
+    Ok(Seg::Expr { src, filters })
+}
+
+/// Splits on `|`, except inside quotes (so `default:"a|b"` works).
+fn split_pipes(s: &str) -> Result<Vec<&str>, String> {
+    let mut out = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '|') => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() {
+        return Err("unclosed quote".into());
+    }
+    out.push(&s[start..]);
+    Ok(out)
+}
+
+fn parse_source(s: &str, path_params: &[&str]) -> Result<Source, String> {
+    let named = |prefix: &str| s.strip_prefix(prefix).filter(|n| !n.is_empty());
+    Ok(match s {
+        "method" => Source::Method,
+        "path" => Source::Path,
+        "query" => Source::Query,
+        "now_ms" => Source::NowMs,
+        "rand" => Source::Rand,
+        "uuid" => Source::Uuid,
+        "body" | "req_body" => Source::BodyRaw,
+        _ => {
+            if let Some(n) = named("path.") {
+                if !path_params.contains(&n) {
+                    return Err(format!("the route path has no ':{n}' segment"));
+                }
+                Source::PathParam(n.to_string())
+            } else if let Some(n) = named("query.") {
+                Source::QueryParam(n.to_string())
+            } else if let Some(n) = named("header.") {
+                Source::Header(n.to_ascii_lowercase())
+            } else if s.starts_with("body.") || s.starts_with("body[") {
+                Source::Body(parse_steps(&s[4..])?)
+            } else if path_params.contains(&s) {
+                Source::PathParam(s.to_string()) // short form: {{id}} for a ':id' segment
+            } else {
+                return Err(format!(
+                    "unknown source '{s}'. Use path.<name>, query.<name>, header.<name>, body.<field>, \
+                     body, method, path, query, now_ms, rand or uuid"
+                ));
+            }
+        }
+    })
+}
+
+/// Parses `.a.b[0]["key with.dot"]` into lookup steps.
+fn parse_steps(s: &str) -> Result<Vec<Step>, String> {
+    let mut steps = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '.' => {
+                let mut key = String::new();
+                while let Some(&n) = chars.peek() {
+                    if n == '.' || n == '[' {
+                        break;
+                    }
+                    key.push(n);
+                    chars.next();
+                }
+                if key.is_empty() {
+                    return Err("empty field name in body path".into());
+                }
+                steps.push(match key.parse::<usize>() {
+                    Ok(i) => Step::Index(i),
+                    Err(_) => Step::Key(key),
+                });
+            }
+            '[' => {
+                let mut tok = String::new();
+                let quote = chars.next_if(|&c| c == '"' || c == '\'');
+                loop {
+                    match chars.next() {
+                        None => return Err("'[' is never closed in body path".into()),
+                        Some(c) if quote == Some(c) => {
+                            if chars.next() != Some(']') {
+                                return Err("expected ']' after quoted key".into());
+                            }
+                            break;
+                        }
+                        Some(']') if quote.is_none() => break,
+                        Some(c) => tok.push(c),
+                    }
+                }
+                steps.push(match quote {
+                    Some(_) => Step::Key(tok),
+                    None => Step::Index(tok.trim().parse().map_err(|_| format!("'[{tok}]' is not an index; quote keys: [\"{tok}\"]"))?),
+                });
+            }
+            _ => return Err(format!("unexpected '{c}' in body path")),
+        }
+        if steps.len() > MAX_PATH_DEPTH {
+            return Err("body path is too deep".into());
+        }
+    }
+    Ok(steps)
+}
+
+fn parse_filter(s: &str) -> Result<Filter, String> {
+    let (name, arg) = match s.split_once(':') {
+        Some((n, a)) => (n.trim(), Some(a.trim())),
+        None => (s, None),
+    };
+    match (name, arg) {
+        ("json", None) => Ok(Filter::Json),
+        ("raw", None) => Ok(Filter::Raw),
+        ("upper", None) => Ok(Filter::Upper),
+        ("lower", None) => Ok(Filter::Lower),
+        ("default", Some(a)) => parse_literal(a).map(Filter::Default),
+        ("default", None) => Err("default needs a value, e.g. default:0 or default:\"n/a\"".into()),
+        _ => Err(format!("unknown filter '{s}'. Use json, raw, upper, lower or default:<value>")),
+    }
+}
+
+fn parse_literal(a: &str) -> Result<Value, String> {
+    let quoted = a.len() >= 2 && ((a.starts_with('"') && a.ends_with('"')) || (a.starts_with('\'') && a.ends_with('\'')));
+    if quoted {
+        return Ok(Value::String(a[1..a.len() - 1].to_string()));
+    }
+    match serde_json::from_str::<Value>(a) {
+        Ok(v @ (Value::Number(_) | Value::Bool(_) | Value::Null)) => Ok(v),
+        _ => Err(format!("default value '{a}' must be a quoted string, a number, true, false or null")),
+    }
+}
+
+// ---------- rendering ----------
+
+/// The request a template is rendered against. Body and query are parsed lazily, once.
+pub struct Ctx<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub params: &'a [(String, String)],
+    pub headers: &'a HeaderMap,
+    pub body: &'a [u8],
+    body_value: OnceCell<Option<Value>>,
+    query_pairs: OnceCell<Vec<(String, String)>>,
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(
+        method: &'a str,
+        path: &'a str,
+        query: Option<&'a str>,
+        params: &'a [(String, String)],
+        headers: &'a HeaderMap,
+        body: &'a [u8],
+    ) -> Self {
+        Self { method, path, query, params, headers, body, body_value: OnceCell::new(), query_pairs: OnceCell::new() }
+    }
+
+    /// The body as JSON; a form-encoded body becomes an object of strings.
+    fn body_value(&self) -> Option<&Value> {
+        self.body_value
+            .get_or_init(|| {
+                if self.body.is_empty() {
+                    return None;
+                }
+                if let Ok(v) = serde_json::from_slice::<Value>(self.body) {
+                    return Some(v);
+                }
+                let is_form = self
+                    .headers
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.contains("application/x-www-form-urlencoded"));
+                is_form.then(|| Value::Object(first_values(form_urlencoded::parse(self.body))))
+            })
+            .as_ref()
+    }
+
+    fn query_param(&self, name: &str) -> Option<&str> {
+        self.query_pairs
+            .get_or_init(|| {
+                form_urlencoded::parse(self.query.unwrap_or("").as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect()
+            })
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn first_values<'a>(pairs: impl Iterator<Item = (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)>) -> Map<String, Value> {
+    let mut m = Map::new();
+    for (k, v) in pairs {
+        m.entry(k.into_owned()).or_insert_with(|| Value::String(v.into_owned()));
+    }
+    m
+}
+
+fn lookup<'v>(mut v: &'v Value, steps: &[Step]) -> Option<&'v Value> {
+    for s in steps {
+        v = match (s, v) {
+            (Step::Key(k), Value::Object(m)) => m.get(k)?,
+            (Step::Index(i), Value::Array(a)) => a.get(*i)?,
+            (Step::Index(i), Value::Object(m)) => m.get(&i.to_string())?,
+            _ => return None,
+        };
+    }
+    Some(v)
+}
+
+fn uuid_v4() -> String {
+    let b = (rand::random::<u128>() & !(0xF000u128 << 64) & !(0xC000u128 << 48)) | (0x4000u128 << 64) | (0x8000u128 << 48);
+    let h = format!("{b:032x}");
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+fn json_escape(s: &str) -> String {
+    let quoted = serde_json::to_string(s).unwrap_or_default();
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+impl Source {
+    fn eval(&self, ctx: &Ctx) -> Option<Value> {
+        let s = |v: &str| Some(Value::String(v.to_string()));
+        match self {
+            Source::Method => s(ctx.method),
+            Source::Path => s(ctx.path),
+            Source::Query => s(ctx.query.unwrap_or("")),
+            Source::NowMs => {
+                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+                Some(Value::from(ms as u64))
+            }
+            Source::Rand => Some(Value::String(format!("{:016x}", rand::random::<u64>()))),
+            Source::Uuid => Some(Value::String(uuid_v4())),
+            Source::BodyRaw => Some(Value::String(String::from_utf8_lossy(ctx.body).into_owned())),
+            Source::PathParam(n) => ctx.params.iter().find(|(k, _)| k == n).and_then(|(_, v)| s(v)),
+            Source::QueryParam(n) => ctx.query_param(n).and_then(s),
+            Source::Header(n) => ctx.headers.get(n.as_str()).and_then(|v| v.to_str().ok()).and_then(s),
+            Source::Body(steps) => ctx.body_value().and_then(|v| lookup(v, steps)).cloned(),
+        }
+    }
+}
+
+impl Template {
+    pub fn render(&self, ctx: &Ctx, escape: Escape) -> String {
+        let mut out = String::new();
+        for seg in &self.segs {
+            match seg {
+                Seg::Lit(t) => out.push_str(t),
+                Seg::Expr { src, filters } => out.push_str(&render_expr(src, filters, ctx, escape)),
+            }
+        }
+        out
+    }
+}
+
+fn render_expr(src: &Source, filters: &[Filter], ctx: &Ctx, escape: Escape) -> String {
+    let mut v = src.eval(ctx);
+    let (mut as_json, mut raw) = (false, false);
+    for f in filters {
+        match f {
+            Filter::Default(d) => {
+                let empty = matches!(&v, None | Some(Value::Null)) || matches!(&v, Some(Value::String(s)) if s.is_empty());
+                if empty {
+                    v = Some(d.clone());
+                }
+            }
+            Filter::Upper => {
+                if let Some(Value::String(s)) = &mut v {
+                    *s = s.to_uppercase();
+                }
+            }
+            Filter::Lower => {
+                if let Some(Value::String(s)) = &mut v {
+                    *s = s.to_lowercase();
+                }
+            }
+            Filter::Json => as_json = true,
+            Filter::Raw => raw = true,
+        }
+    }
+    if as_json {
+        // A complete JSON value: strings quoted and escaped, missing becomes null.
+        return serde_json::to_string(&v.unwrap_or(Value::Null)).unwrap_or_else(|_| "null".into());
+    }
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) if escape == Escape::Json && !raw => json_escape(&s),
+        Some(Value::String(s)) => s,
+        Some(other) => other.to_string(), // numbers, booleans, objects and arrays as compact JSON
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(tpl: &str, params: &[&str], body: &str, query: Option<&str>, escape: Escape) -> String {
+        let t = Template::compile(tpl, params).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tenant", "acme".parse().unwrap());
+        let ps: Vec<(String, String)> = params.iter().map(|p| (p.to_string(), "p-val".to_string())).collect();
+        let ctx = Ctx::new("POST", "/orders/1", query, &ps, &headers, body.as_bytes());
+        t.render(&ctx, escape)
+    }
+
+    fn json(tpl: &str, body: &str) -> String {
+        render(tpl, &[], body, None, Escape::Json)
+    }
+
+    #[test]
+    fn body_paths() {
+        let body = r#"{"order":{"id":7,"items":[{"sku":"A1"},{"sku":"B2"}],"a.b":"dot"}}"#;
+        assert_eq!(json("{{body.order.id}}", body), "7");
+        assert_eq!(json("{{body.order.items.1.sku}}", body), "B2");
+        assert_eq!(json("{{body.order.items[0].sku}}", body), "A1");
+        assert_eq!(json(r#"{{body.order["a.b"]}}"#, body), "dot");
+        assert_eq!(json("{{body.order.items}}", body), r#"[{"sku":"A1"},{"sku":"B2"}]"#);
+        assert_eq!(json("[{{body.order.missing}}]", body), "[]");
+        assert_eq!(json("{{body.order.items.9.sku | json}}", body), "null");
+    }
+
+    #[test]
+    fn sources() {
+        assert_eq!(render("{{path.id}}-{{id}}", &["id"], "", None, Escape::Json), "p-val-p-val");
+        assert_eq!(render("{{query.page}}|{{query.q}}", &[], "", Some("page=2&q=a%20b+c"), Escape::Json), "2|a b c");
+        assert_eq!(json("{{header.X-Tenant | upper}}", ""), "ACME");
+        assert_eq!(json("{{method}} {{path}}", ""), "POST /orders/1");
+        assert_eq!(json("{{uuid}}", "").len(), 36);
+    }
+
+    #[test]
+    fn form_body() {
+        let t = Template::compile("{{body.amount}}/{{body.note}}", &[]).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("content-type", "application/x-www-form-urlencoded".parse().unwrap());
+        let ctx = Ctx::new("POST", "/", None, &[], &h, b"amount=5&note=hi%21&amount=9");
+        assert_eq!(t.render(&ctx, Escape::Json), "5/hi!");
+    }
+
+    #[test]
+    fn filters() {
+        let body = r#"{"name":"Ali \"Veli\"","n":5,"empty":""}"#;
+        assert_eq!(json("{{body.name | json}}", body), r#""Ali \"Veli\"""#);
+        assert_eq!(json("{{body.n | json}}", body), "5");
+        assert_eq!(json("{{body.x | default:0 | json}}", body), "0");
+        assert_eq!(json(r#"{{body.empty | default:"n/a"}}"#, body), "n/a");
+        assert_eq!(json("{{body.x | default:'a|b'}}", body), "a|b");
+        assert_eq!(json("{{body.name | raw}}", body), r#"Ali "Veli""#);
+    }
+
+    #[test]
+    fn request_values_cannot_break_out_or_inject() {
+        // quotes and backslashes are escaped inside a JSON string
+        let body = r#"{"name":"x\",\"admin\":true,\"y\":\"\\"}"#;
+        let out = json(r#"{"name":"{{body.name}}"}"#, body);
+        let parsed: Value = serde_json::from_str(&out).expect("still valid JSON");
+        assert_eq!(parsed.as_object().unwrap().len(), 1);
+        // template syntax in request data is output as text, never evaluated
+        assert_eq!(json("{{body.t}}", r#"{"t":"{{rand}} {{body.t}}"}"#), "{{rand}} {{body.t}}");
+        assert_eq!(render("{{query.q}}", &[], "", Some("q=%7B%7Bmethod%7D%7D"), Escape::None), "{{method}}");
+    }
+
+    #[test]
+    fn compile_errors() {
+        for bad in ["{{nope}}", "{{body.}}", "{{body[x]}}", "{{query.}}", "{{path.id}}", "{{body.a | shout}}", "{{default}}", "{{body.a | default:abc}}", "{{body", "{{ }}"] {
+            assert!(Template::compile(bad, &[]).is_err(), "should reject {bad}");
+        }
+        assert!(Template::compile("{{path.id}}", &["id"]).is_ok());
+    }
+}

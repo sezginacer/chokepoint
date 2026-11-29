@@ -12,7 +12,7 @@ but with **capacity, queueing, latency and failures you control**, even mid-test
 ![k6](https://img.shields.io/badge/load%20test-k6-7d64ff?logo=k6&logoColor=white)
 ![Prometheus](https://img.shields.io/badge/metrics-Prometheus-e6522c?logo=prometheus&logoColor=white)
 
-[Why](#-why) · [Quick start](#-quick-start) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Live changes](#-change-it-while-the-test-runs) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Metrics](#-metrics)
+[Why](#-why) · [Quick start](#-quick-start) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Templates](#-response-templates) · [Live changes](#-change-it-while-the-test-runs) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Metrics](#-metrics)
 
 </div>
 
@@ -128,8 +128,8 @@ routes:
   - method: POST
     path: /v1/payments
     status: 201
-    headers: { X-Request-Id: "{{rand}}" }
-    body: '{"paymentId":"{{rand}}","status":"APPROVED","request":{{req_body}}}'
+    headers: { X-Request-Id: "{{header.x-request-id | default:'generated'}}" }
+    body: '{"paymentId":"{{uuid}}","orderId":"{{body.orderId}}","amount":{{body.amount | json}}}'
     latency: { dist: lognormal, median_ms: 120, p99_ms: 900 }   # per-route override
     errors:  { error_rate: 0.03, error_status: 502 }
 ```
@@ -155,10 +155,11 @@ routes:
 | | `hang_rate`, `hang_ms` | `0`, `60000` | Share that holds a slot for `hang_ms`, then gets `504` |
 | `routes[]` | `method` | any | HTTP method, or `*` |
 | | `path` | `/*` | `:name` captures a segment; a trailing `*` matches the rest |
-| | `status`, `content_type`, `headers`, `body` | `200`, JSON, none, `{}` | The response |
+| | `status`, `content_type` | `200`, `application/json` | The response status and type. A `json` content type turns on JSON escaping in templates |
+| | `headers`, `body` | none, `{}` | [Templates](#-response-templates) |
 | | `latency`, `errors` | global | Per-route overrides |
 
-**Body placeholders:** `{{name}}` for captured segments, `{{method}}`, `{{path}}`, `{{query}}`, `{{req_body}}`, `{{now_ms}}`, `{{rand}}` (random hex id).
+Response bodies and header values are templates; see [Response templates](#-response-templates).
 
 `listen` (default `0.0.0.0:8080`) is only read at startup.
 
@@ -166,6 +167,60 @@ routes:
 
 > [!TIP]
 > `lognormal` is usually the most realistic choice. Give it the median and p99 you see from the real service.
+
+## 🧩 Response templates
+
+Responses can echo anything from the request: path segments, query parameters, headers, and fields of a JSON or form body.
+
+```yaml
+- method: POST
+  path: /v1/orders/:orderId
+  headers:
+    X-Request-Id: "{{header.x-request-id | default:'generated'}}"
+  body: >-
+    {"orderId":"{{path.orderId}}",
+     "customer":"{{body.customer.name}}",
+     "firstSku":{{body.items[0].sku | json}},
+     "qty":{{body.items[0].qty | default:1 | json}},
+     "currency":"{{query.currency | default:'TRY' | upper}}",
+     "tenant":"{{header.x-tenant}}",
+     "id":"{{uuid}}"}
+```
+
+```console
+$ curl -X POST '127.0.0.1:8080/v1/orders/A-42?currency=eur' -H 'X-Tenant: acme' \
+       -d '{"customer":{"name":"Ali"},"items":[{"sku":"S1","qty":3}]}'
+{"orderId":"A-42","customer":"Ali","firstSku":"S1","qty":3,"currency":"EUR","tenant":"acme","id":"d93a278c-…"}
+```
+
+An expression is `{{ source | filter | filter }}`.
+
+| Source | Value |
+|---|---|
+| `path.<name>` | A `:name` segment of the route path, URL-decoded. `{{name}}` works as a short form |
+| `query.<name>` | A query parameter, URL-decoded. The first one wins if it repeats |
+| `header.<name>` | A request header, case-insensitive |
+| `body.<field>…` | A field of the request body. Walk with `.field`, `.0` or `[0]`, and `["key.with.dots"]`. JSON bodies work with any content type; `application/x-www-form-urlencoded` bodies are read as flat fields |
+| `body` | The raw request body |
+| `method`, `path`, `query` | The request method, path and raw query string |
+| `now_ms`, `rand`, `uuid` | Unix time in ms, a random 16-digit hex id, a random UUID v4 |
+
+| Filter | Effect |
+|---|---|
+| `json` | Writes a complete JSON value: strings quoted, objects and arrays as JSON, a missing value as `null`. **Use it outside quotes** |
+| `default:<value>` | Used when the value is missing, `null` or empty. The value is `'text'`, `"text"`, a number, `true`, `false` or `null` |
+| `upper`, `lower` | Changes the case of a string |
+| `raw` | Turns off JSON escaping for this value |
+
+A missing value renders as an empty string, or as `null` with `json`. Numbers, booleans, objects and arrays render as JSON in any case.
+
+> [!IMPORTANT]
+> **Templates are safe by design.**
+> - Templates are checked when the config is loaded. An unknown source or filter, a `path.<name>` that the route does not capture, or a syntax error is a config error, returned as `400` for `PATCH`.
+> - Request values are never evaluated as templates. A client sending `{{uuid}}` gets the text `{{uuid}}` back.
+> - With a JSON `content_type`, strings are JSON-escaped, so `"` or `\` in the request cannot break out of the string they are placed in. Outside quotes, use `| json`.
+> - A header value that would contain a newline or other control character is dropped, so request data cannot add response headers.
+> - Nothing is executed: there is a fixed list of sources and filters, and body paths are plain lookups with a depth limit.
 
 ## 🔁 Change it while the test runs
 

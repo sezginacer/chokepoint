@@ -1,5 +1,8 @@
+use crate::template::{Escape, Template};
+use axum::http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Whole service configuration. Every field has a default, so a config file
 /// (or a PATCH body) only needs to mention what it changes.
@@ -125,11 +128,23 @@ pub struct Route {
     pub path: String,
     pub status: u16,
     pub content_type: String,
+    /// Header values are templates too (rendered without escaping; unsafe results are dropped).
     pub headers: HashMap<String, String>,
-    /// Placeholders: {{<param>}}, {{method}}, {{path}}, {{query}}, {{req_body}}, {{now_ms}}, {{rand}}
+    /// A template, see `template.rs`: {{path.id}}, {{query.page}}, {{header.x-tenant}},
+    /// {{body.order.items[0].sku | json}}, {{body}}, {{method}}, {{now_ms}}, {{uuid}} ...
     pub body: String,
     pub latency: Option<Latency>,
     pub errors: Option<Errors>,
+    /// Built by `Config::validate`.
+    #[serde(skip)]
+    pub compiled: Option<Arc<CompiledRoute>>,
+}
+
+#[derive(Debug)]
+pub struct CompiledRoute {
+    pub body: Template,
+    pub escape: Escape,
+    pub headers: Vec<(HeaderName, Template)>,
 }
 
 impl Default for Route {
@@ -143,6 +158,7 @@ impl Default for Route {
             body: "{}".into(),
             latency: None,
             errors: None,
+            compiled: None,
         }
     }
 }
@@ -186,17 +202,26 @@ impl Config {
         }
         check_latency(&self.latency)?;
         check_errors(&self.errors)?;
-        for r in &self.routes {
+        for r in &mut self.routes {
             if !r.path.starts_with('/') {
                 return Err(format!("route path must start with '/': {}", r.path));
             }
             check_status("route status", r.status)?;
             if let Some(l) = &r.latency { check_latency(l)?; }
             if let Some(e) = &r.errors { check_errors(e)?; }
+            let params: Vec<&str> = r.path.split('/').filter_map(|s| s.strip_prefix(':')).collect();
+            let body = Template::compile(&r.body, &params).map_err(|e| format!("route {} body: {e}", r.path))?;
+            let mut headers = Vec::new();
             for (k, v) in &r.headers {
-                axum::http::HeaderName::from_bytes(k.as_bytes()).map_err(|_| format!("bad header name: {k}"))?;
-                axum::http::HeaderValue::from_str(v).map_err(|_| format!("bad header value for {k}"))?;
+                let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| format!("bad header name: {k}"))?;
+                let t = Template::compile(v, &params).map_err(|e| format!("route {} header {k}: {e}", r.path))?;
+                if t.is_static() {
+                    HeaderValue::from_str(v).map_err(|_| format!("bad header value for {k}"))?;
+                }
+                headers.push((name, t));
             }
+            let escape = if r.content_type.to_ascii_lowercase().contains("json") { Escape::Json } else { Escape::None };
+            r.compiled = Some(Arc::new(CompiledRoute { body, escape, headers }));
         }
         self.load_curve.sort_by_key(|s| s.above_inflight);
         Ok(self)

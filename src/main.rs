@@ -1,12 +1,13 @@
 mod config;
 mod sim;
+mod template;
 
 use arc_swap::ArcSwap;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::State,
-    http::{HeaderValue, Method, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -71,7 +72,7 @@ async fn main() {
 
 // ---------- simulated service ----------
 
-async fn handle(State(st): St, method: Method, uri: Uri, body: Bytes) -> Response {
+async fn handle(State(st): St, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let arrived = Instant::now();
     let cfg = st.cfg.load_full();
     let m = &st.metrics;
@@ -120,7 +121,8 @@ async fn handle(State(st): St, method: Method, uri: Uri, body: Bytes) -> Respons
         json(status(errors.error_status), &errors.error_body)
     } else {
         m.ok.fetch_add(1, SeqCst);
-        build_response(route, &params, &method, &uri, &body)
+        let ctx = template::Ctx::new(method.as_str(), uri.path(), uri.query(), &params, &headers, &body);
+        build_response(route, &ctx)
     };
     m.latency.observe(arrived.elapsed());
     resp
@@ -142,7 +144,8 @@ fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Option<(
             }
             let Some(s) = segs.get(i) else { continue 'routes };
             if let Some(name) = p.strip_prefix(':') {
-                params.push((name.to_string(), s.to_string()));
+                let value = percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
+                params.push((name.to_string(), value));
             } else if p != s {
                 continue 'routes;
             }
@@ -154,26 +157,19 @@ fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Option<(
     None
 }
 
-fn build_response(route: &Route, params: &[(String, String)], method: &Method, uri: &Uri, req: &Bytes) -> Response {
-    let mut body = route.body.clone();
-    if body.contains("{{") {
-        for (k, v) in params {
-            body = body.replace(&format!("{{{{{k}}}}}"), v);
-        }
-        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
-        body = body
-            .replace("{{method}}", method.as_str())
-            .replace("{{path}}", uri.path())
-            .replace("{{query}}", uri.query().unwrap_or(""))
-            .replace("{{now_ms}}", &now_ms.to_string())
-            .replace("{{rand}}", &format!("{:016x}", rand::random::<u64>()))
-            .replace("{{req_body}}", &String::from_utf8_lossy(req));
-    }
+fn build_response(route: &Route, ctx: &template::Ctx) -> Response {
+    let Some(c) = &route.compiled else {
+        return json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"route was not compiled"}"#);
+    };
     let mut b = Response::builder().status(status(route.status)).header(header::CONTENT_TYPE, &route.content_type);
-    for (k, v) in &route.headers {
-        b = b.header(k, v);
+    for (name, t) in &c.headers {
+        // A value with control characters (e.g. CR/LF from the request) is invalid and skipped,
+        // so request data can never add headers of its own.
+        if let Ok(v) = HeaderValue::from_str(&t.render(ctx, template::Escape::None)) {
+            b = b.header(name, v);
+        }
     }
-    b.body(Body::from(body)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    b.body(Body::from(c.body.render(ctx, c.escape))).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn status(code: u16) -> StatusCode {
