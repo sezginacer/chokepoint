@@ -1,0 +1,64 @@
+# chokepoint example config. Every field is optional; missing ones take their defaults.
+listen: "0.0.0.0:8080"
+
+# How much work the fake service can do at once, and where the rest waits.
+capacity:
+  max_concurrency: 50      # requests processed at the same time (0 = unlimited)
+  queue_size: 200          # requests allowed to wait for a free slot
+  queue_timeout_ms: 2000   # longest wait in the queue (0 = forever)
+  reject_status: 503       # status when the queue is full or the wait times out
+
+# Accepted requests per second (token bucket). rps: 0 = off.
+rate_limit:
+  rps: 0
+  burst: 0                 # 0 = same as rps
+  status: 429
+
+# Make the service slower as it gets busier: extra latency once in-flight requests
+# pass a threshold. The highest threshold passed wins.
+#
+# Careful: with all slots busy the service can carry about
+#   max_concurrency / (mean latency + extra_ms)
+# requests per second. If that falls below the incoming rate, the queue never drains
+# and the service stays slow even after capacity comes back (a metastable failure).
+# With the values below, 50 busy slots still carry ~430 rps, so a 300 rps test recovers.
+# To test the stuck state on purpose, set the last step to e.g. extra_ms: 200
+# (50 / 0.255 s ~ 196 rps < 300 rps).
+load_curve:
+  - { above_inflight: 30, extra_ms: 20 }
+  - { above_inflight: 45, extra_ms: 60 }
+
+# Default latency. dist: none | fixed | uniform | normal | lognormal
+latency:
+  dist: lognormal
+  median_ms: 40
+  p99_ms: 250
+
+# Default fault injection
+errors:
+  error_rate: 0.01         # 1% answered with error_status
+  error_status: 500
+  hang_rate: 0.0           # share that holds a slot for hang_ms, then gets 504
+  hang_ms: 30000
+
+# The first matching route wins. ":name" captures a path segment, a trailing "*" matches the rest.
+# Body placeholders: {{<param>}} {{method}} {{path}} {{query}} {{req_body}} {{now_ms}} {{rand}}
+routes:
+  - method: GET
+    path: /v1/customers/:id
+    body: '{"id":"{{id}}","name":"Test Customer","status":"ACTIVE","fetchedAt":{{now_ms}}}'
+
+  - method: POST
+    path: /v1/payments
+    status: 201
+    headers:
+      X-Request-Id: "{{rand}}"
+    body: '{"paymentId":"{{rand}}","status":"APPROVED","request":{{req_body}}}'
+    # this route is slower and fails more often
+    latency: { dist: lognormal, median_ms: 120, p99_ms: 900 }
+    errors: { error_rate: 0.03, error_status: 502 }
+
+  - method: GET
+    path: /health
+    body: '{"status":"UP"}'
+    latency: { dist: none }

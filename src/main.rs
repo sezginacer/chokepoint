@@ -1,0 +1,254 @@
+mod config;
+mod sim;
+
+use arc_swap::ArcSwap;
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::State,
+    http::{HeaderValue, Method, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use config::{Config, Route};
+use sim::{Gate, GateError, Metrics, TokenBucket};
+use std::{path::PathBuf, sync::Arc, sync::atomic::Ordering::SeqCst, time::Duration};
+use tokio::time::Instant;
+
+struct AppState {
+    cfg: ArcSwap<Config>,
+    gate: Gate,
+    bucket: TokenBucket,
+    metrics: Metrics,
+    config_path: Option<PathBuf>,
+}
+
+type St = State<Arc<AppState>>;
+
+fn load_file(path: &PathBuf) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    serde_yaml::from_str::<Config>(&text).map_err(|e| format!("bad config: {e}"))?.validate()
+}
+
+#[tokio::main]
+async fn main() {
+    let config_path = std::env::args().nth(1).map(PathBuf::from);
+    let cfg = match &config_path {
+        Some(p) => load_file(p).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }),
+        None => Config::default(),
+    };
+    let listen = cfg.listen.clone();
+    println!(
+        "chokepoint listening on {listen} | max_concurrency={} queue_size={} rate_limit_rps={} routes={}",
+        cfg.capacity.max_concurrency, cfg.capacity.queue_size, cfg.rate_limit.rps, cfg.routes.len()
+    );
+
+    let state = Arc::new(AppState {
+        cfg: ArcSwap::from_pointee(cfg),
+        gate: Gate::default(),
+        bucket: TokenBucket::default(),
+        metrics: Metrics::default(),
+        config_path,
+    });
+
+    let app = Router::new()
+        .route("/__admin/config", get(get_config).put(put_config).patch(patch_config))
+        .route("/__admin/reload", post(reload_config))
+        .route("/__admin/stats", get(stats))
+        .route("/metrics", get(metrics))
+        .fallback(handle)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| {
+        eprintln!("cannot listen on {listen}: {e}");
+        std::process::exit(1);
+    });
+    axum::serve(listener, app).await.unwrap();
+}
+
+// ---------- simulated service ----------
+
+async fn handle(State(st): St, method: Method, uri: Uri, body: Bytes) -> Response {
+    let arrived = Instant::now();
+    let cfg = st.cfg.load_full();
+    let m = &st.metrics;
+
+    let Some((route, params)) = match_route(&cfg.routes, &method, uri.path()) else {
+        m.not_found.fetch_add(1, SeqCst);
+        return json(StatusCode::NOT_FOUND, r#"{"error":"no route configured for this path"}"#);
+    };
+
+    if !st.bucket.try_take(&cfg.rate_limit) {
+        m.rejected_rate_limit.fetch_add(1, SeqCst);
+        let mut r = json(status(cfg.rate_limit.status), r#"{"error":"rate limit exceeded"}"#);
+        r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return r;
+    }
+
+    let (_permit, in_flight) = match st.gate.acquire(&st.cfg).await {
+        Ok(p) => p,
+        Err(e) => {
+            let (counter, msg) = match e {
+                GateError::QueueFull => (&m.rejected_queue_full, r#"{"error":"over capacity: queue full"}"#),
+                GateError::QueueTimeout => (&m.rejected_queue_timeout, r#"{"error":"over capacity: queue timeout"}"#),
+            };
+            counter.fetch_add(1, SeqCst);
+            return json(status(cfg.capacity.reject_status), msg);
+        }
+    };
+    m.queue_wait.observe(arrived.elapsed());
+
+    let errors = route.errors.as_ref().unwrap_or(&cfg.errors);
+    let latency = route.latency.as_ref().unwrap_or(&cfg.latency);
+    let delay_ms = sim::sample_ms(latency) + sim::load_extra_ms(&cfg.load_curve, in_flight);
+    let roll: f64 = rand::random();
+
+    // A hung request keeps its slot, like a stuck worker in a real service.
+    if roll < errors.hang_rate {
+        m.hang_injected.fetch_add(1, SeqCst);
+        tokio::time::sleep(Duration::from_millis(errors.hang_ms)).await;
+        return json(StatusCode::GATEWAY_TIMEOUT, r#"{"error":"injected hang"}"#);
+    }
+
+    tokio::time::sleep(Duration::from_secs_f64(delay_ms / 1000.0)).await;
+
+    let resp = if roll < errors.hang_rate + errors.error_rate {
+        m.error_injected.fetch_add(1, SeqCst);
+        json(status(errors.error_status), &errors.error_body)
+    } else {
+        m.ok.fetch_add(1, SeqCst);
+        build_response(route, &params, &method, &uri, &body)
+    };
+    m.latency.observe(arrived.elapsed());
+    resp
+}
+
+fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Option<(&'a Route, Vec<(String, String)>)> {
+    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    'routes: for r in routes {
+        if let Some(m) = &r.method {
+            if m != "*" && !m.eq_ignore_ascii_case(method.as_str()) {
+                continue;
+            }
+        }
+        let pat: Vec<&str> = r.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+        let mut params = Vec::new();
+        for (i, p) in pat.iter().enumerate() {
+            if *p == "*" && i == pat.len() - 1 {
+                return Some((r, params));
+            }
+            let Some(s) = segs.get(i) else { continue 'routes };
+            if let Some(name) = p.strip_prefix(':') {
+                params.push((name.to_string(), s.to_string()));
+            } else if p != s {
+                continue 'routes;
+            }
+        }
+        if pat.len() == segs.len() {
+            return Some((r, params));
+        }
+    }
+    None
+}
+
+fn build_response(route: &Route, params: &[(String, String)], method: &Method, uri: &Uri, req: &Bytes) -> Response {
+    let mut body = route.body.clone();
+    if body.contains("{{") {
+        for (k, v) in params {
+            body = body.replace(&format!("{{{{{k}}}}}"), v);
+        }
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+        body = body
+            .replace("{{method}}", method.as_str())
+            .replace("{{path}}", uri.path())
+            .replace("{{query}}", uri.query().unwrap_or(""))
+            .replace("{{now_ms}}", &now_ms.to_string())
+            .replace("{{rand}}", &format!("{:016x}", rand::random::<u64>()))
+            .replace("{{req_body}}", &String::from_utf8_lossy(req));
+    }
+    let mut b = Response::builder().status(status(route.status)).header(header::CONTENT_TYPE, &route.content_type);
+    for (k, v) in &route.headers {
+        b = b.header(k, v);
+    }
+    b.body(Body::from(body)).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn status(code: u16) -> StatusCode {
+    StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn json(code: StatusCode, body: &str) -> Response {
+    (code, [(header::CONTENT_TYPE, "application/json")], body.to_string()).into_response()
+}
+
+// ---------- admin ----------
+
+fn apply(st: &AppState, new: Config, how: &str) -> Response {
+    println!(
+        "config {how}: max_concurrency={} queue_size={} queue_timeout_ms={} rate_limit_rps={} load_steps={} routes={}",
+        new.capacity.max_concurrency, new.capacity.queue_size, new.capacity.queue_timeout_ms,
+        new.rate_limit.rps, new.load_curve.len(), new.routes.len()
+    );
+    st.cfg.store(Arc::new(new));
+    st.gate.wake_all(); // waiters re-check against the new limit
+    Json(&**st.cfg.load()).into_response()
+}
+
+fn bad_request(msg: String) -> Response {
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+async fn get_config(State(st): St) -> Response {
+    Json(&**st.cfg.load()).into_response()
+}
+
+/// Replaces the whole config. Accepts JSON or YAML.
+async fn put_config(State(st): St, body: Bytes) -> Response {
+    match serde_yaml::from_slice::<Config>(&body).map_err(|e| e.to_string()).and_then(Config::validate) {
+        Ok(c) => apply(&st, c, "replaced"),
+        Err(e) => bad_request(e),
+    }
+}
+
+/// Changes only the given fields, e.g. {"capacity":{"max_concurrency":20}}. Accepts JSON or YAML.
+async fn patch_config(State(st): St, body: Bytes) -> Response {
+    let patch: serde_json::Value = match serde_yaml::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad_request(e.to_string()),
+    };
+    let mut current = serde_json::to_value(&**st.cfg.load()).unwrap();
+    config::merge(&mut current, patch);
+    match serde_json::from_value::<Config>(current).map_err(|e| e.to_string()).and_then(Config::validate) {
+        Ok(c) => apply(&st, c, "patched"),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn reload_config(State(st): St) -> Response {
+    let Some(path) = &st.config_path else {
+        return bad_request("started without a config file".into());
+    };
+    match load_file(path) {
+        Ok(c) => apply(&st, c, "reloaded"),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn stats(State(st): St) -> Response {
+    let counters: serde_json::Map<_, _> =
+        st.metrics.counters().iter().map(|(k, v)| (k.to_string(), (*v).into())).collect();
+    Json(serde_json::json!({
+        "in_flight": st.gate.in_flight.load(SeqCst),
+        "queued": st.gate.queued.load(SeqCst),
+        "requests": counters,
+    }))
+    .into_response()
+}
+
+async fn metrics(State(st): St) -> Response {
+    let body = st.metrics.render(&st.gate, &st.cfg.load());
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
+}
