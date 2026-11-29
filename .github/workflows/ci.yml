@@ -45,7 +45,7 @@ jobs:
             cargo llvm-cov report --ignore-filename-regex 'src/tests\.rs' --summary-only
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lcov
           path: lcov.info
