@@ -7,7 +7,7 @@ MOCK_URL ?= http://127.0.0.1:8080
 SPEC    ?=
 OUT     ?= config.generated.yaml
 
-.PHONY: help build run test fmt lint check coverage import load docker up down clean
+.PHONY: help build run test fmt lint check coverage audit import load docker up down clean
 
 help: ## Show this help
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  \033[36m%-8s\033[0m %s\n", $$1, $$2}'
@@ -34,6 +34,9 @@ check: ## Everything CI runs
 
 coverage: ## Line coverage report (needs cargo-llvm-cov)
 	cargo llvm-cov --ignore-filename-regex 'tests\.rs$' --summary-only
+
+audit: ## Check dependencies for known vulnerabilities (needs cargo-audit)
+	cargo audit --deny warnings
 
 import: build ## Write OUT (default config.generated.yaml) from the OpenAPI spec SPEC
 	@test -n "$(SPEC)" || { echo "usage: make import SPEC=api.yaml [OUT=file.yaml]"; exit 2; }

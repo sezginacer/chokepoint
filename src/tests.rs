@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use tower::ServiceExt;
 
 fn state(yaml: &str) -> Arc<AppState> {
-    let cfg = serde_yaml::from_str::<Config>(yaml).unwrap().validate().unwrap();
+    let cfg = yaml_serde::from_str::<Config>(yaml).unwrap().validate().unwrap();
     new_state(cfg, None)
 }
 
@@ -73,7 +73,7 @@ routes: [{ path: /slow }]
 
 #[test]
 fn route_matching() {
-    let cfg = serde_yaml::from_str::<Config>(
+    let cfg = yaml_serde::from_str::<Config>(
         "routes:
            - { method: POST, path: /orders/:id }
            - { method: '*', path: /orders/:id/items/:item }
@@ -555,7 +555,7 @@ fn matchers() {
         (r#"{"o": {"a": 1}}"#, "body.o: { eq: { a: 1 } }", true),
     ];
     for (body, when, expected) in cases {
-        let map: serde_json::Map<String, serde_json::Value> = serde_yaml::from_str(when).unwrap();
+        let map: serde_json::Map<String, serde_json::Value> = yaml_serde::from_str(when).unwrap();
         let conds = matching::compile(&map, &[]).unwrap();
         let headers = HeaderMap::new();
         let ctx = template::Ctx::new("POST", "/", None, &[], &headers, body.as_bytes());

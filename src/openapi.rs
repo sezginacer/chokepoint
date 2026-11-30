@@ -27,7 +27,7 @@ const MAX_PICK: usize = 256;
 
 /// Reads a spec (YAML or JSON) and returns the config as YAML text.
 pub fn import(spec_text: &str, source_name: &str) -> Result<String, String> {
-    let spec: Value = serde_yaml::from_str(spec_text).map_err(|e| format!("cannot parse the spec: {e}"))?;
+    let spec: Value = yaml_serde::from_str(spec_text).map_err(|e| format!("cannot parse the spec: {e}"))?;
     let config = to_config(&spec)?;
     // Make sure what we write is a config chokepoint accepts.
     serde_json::from_value::<Config>(config.clone())
@@ -47,7 +47,7 @@ pub fn import(spec_text: &str, source_name: &str) -> Result<String, String> {
     let _ = writeln!(out, "# Documented non-default responses are sent when the request has the header");
     let _ = writeln!(out, "#   X-Chokepoint-Response: <status>");
     let _ = writeln!(out, "# Give such a variant a `weight` instead of `when` to return it at random.");
-    out.push_str(&serde_yaml::to_string(&config).map_err(|e| e.to_string())?);
+    out.push_str(&yaml_serde::to_string(&config).map_err(|e| e.to_string())?);
     Ok(out)
 }
 

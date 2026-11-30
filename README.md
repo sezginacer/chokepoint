@@ -147,6 +147,7 @@ Point your app's dependency URL at `http://<chokepoint-host>:8080`.
 | `make run` | Build and run with `CONFIG` (default `config.yaml`) |
 | `make check` | Format check, clippy and tests, the same as CI |
 | `make coverage` | Line coverage report (needs [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)) |
+| `make audit` | Check dependencies for known vulnerabilities (needs [`cargo-audit`](https://github.com/rustsec/rustsec/tree/main/cargo-audit)) |
 | `make load` | Run the k6 scenario. Takes `APP_URL`, `MOCK_URL`, `RATE`, `PHASE_S`, `MODE` |
 | `make import SPEC=api.yaml` | Write `config.generated.yaml` from an OpenAPI spec (`OUT=` to choose the file) |
 | `make docker` | Build the Docker image |

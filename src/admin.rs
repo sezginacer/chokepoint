@@ -43,13 +43,13 @@ async fn get_config(State(st): St) -> Response {
 
 /// Replaces the whole config. Accepts JSON or YAML.
 async fn put_config(State(st): St, body: Bytes) -> Response {
-    let new = serde_yaml::from_slice::<Config>(&body).map_err(|e| e.to_string()).and_then(Config::validate);
+    let new = yaml_serde::from_slice::<Config>(&body).map_err(|e| e.to_string()).and_then(Config::validate);
     reply(new.and_then(|c| st.change("replaced", |_| Ok(c))))
 }
 
 /// Changes only the given fields, e.g. {"capacity":{"max_concurrency":20}}. Accepts JSON or YAML.
 async fn patch_config(State(st): St, body: Bytes) -> Response {
-    let patch: serde_json::Value = match serde_yaml::from_slice(&body) {
+    let patch: serde_json::Value = match yaml_serde::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return bad_request(e.to_string()),
     };

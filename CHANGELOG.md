@@ -7,6 +7,14 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+### Changed
+- YAML is read and written with `yaml_serde`, the maintained successor of the deprecated
+  `serde_yaml`. This also drops `unsafe-libyaml`, flagged as unmaintained (RUSTSEC-2024-0449).
+
+### Added
+- Dependency audit against the RustSec advisory database in CI, on dependency changes and
+  weekly; `make audit`.
+
 ## [0.1.0] - 2026-11-30
 
 The first release.

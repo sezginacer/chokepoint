@@ -18,6 +18,14 @@ rustup component add llvm-tools-preview
 make coverage
 ```
 
+Dependencies are checked against the RustSec advisory database in CI, on every change to
+`Cargo.toml` or `Cargo.lock` and every week. To run it locally:
+
+```bash
+cargo install cargo-audit   # or: brew install cargo-audit
+make audit
+```
+
 Without `make`, the equivalents are:
 
 ```bash

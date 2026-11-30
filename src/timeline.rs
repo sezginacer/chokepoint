@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn durations() {
-        let d = |y: &str| serde_yaml::from_str::<Dur>(y).map(|d| d.0.as_millis());
+        let d = |y: &str| yaml_serde::from_str::<Dur>(y).map(|d| d.0.as_millis());
         assert_eq!(d("90s").unwrap(), 90_000);
         assert_eq!(d("1500ms").unwrap(), 1500);
         assert_eq!(d("2m").unwrap(), 120_000);

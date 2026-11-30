@@ -62,7 +62,7 @@ impl AppState {
 
 fn load_file(path: &Path) -> Result<Config, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    serde_yaml::from_str::<Config>(&text).map_err(|e| format!("bad config: {e}"))?.validate()
+    yaml_serde::from_str::<Config>(&text).map_err(|e| format!("bad config: {e}"))?.validate()
 }
 
 #[tokio::main]

@@ -366,7 +366,7 @@ mod tests {
     use crate::template::Escape;
 
     fn from_yaml(y: &str) -> Result<Config, String> {
-        serde_yaml::from_str::<Config>(y).map_err(|e| e.to_string()).and_then(Config::validate)
+        yaml_serde::from_str::<Config>(y).map_err(|e| e.to_string()).and_then(Config::validate)
     }
 
     fn err(y: &str) -> String {

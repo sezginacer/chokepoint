@@ -8,7 +8,7 @@ const SAMPLE: &str = include_str!("../../examples/orders-api.yaml");
 const SAMPLE_V2: &str = include_str!("../../examples/orders-api-swagger2.yaml");
 
 fn load(yaml: &str) -> Config {
-    serde_yaml::from_str::<Config>(yaml).unwrap().validate().unwrap()
+    yaml_serde::from_str::<Config>(yaml).unwrap().validate().unwrap()
 }
 
 fn spec(paths: &str) -> String {
@@ -16,7 +16,7 @@ fn spec(paths: &str) -> String {
 }
 
 fn first_body(paths: &str) -> String {
-    let cfg = to_config(&serde_yaml::from_str(&spec(paths)).unwrap()).unwrap();
+    let cfg = to_config(&yaml_serde::from_str(&spec(paths)).unwrap()).unwrap();
     cfg["routes"][0]["body"].as_str().unwrap().to_string()
 }
 
@@ -130,14 +130,14 @@ fn status_codes() {
     let only_default = spec(
         "  /a:\n    get:\n      responses:\n        default: { description: d, content: { application/json: { schema: { type: integer, minimum: 3, maximum: 3 } } } }\n",
     );
-    let cfg = to_config(&serde_yaml::from_str(&only_default).unwrap()).unwrap();
+    let cfg = to_config(&yaml_serde::from_str(&only_default).unwrap()).unwrap();
     assert_eq!(
         (cfg["routes"][0]["status"].as_u64(), cfg["routes"][0]["body"].as_str()),
         (Some(200), Some("{{random.int(3, 3)}}"))
     );
 
     let none = spec("  /a:\n    get: { responses: {} }\n");
-    let cfg = to_config(&serde_yaml::from_str(&none).unwrap()).unwrap();
+    let cfg = to_config(&yaml_serde::from_str(&none).unwrap()).unwrap();
     assert_eq!(cfg["routes"][0]["status"], 200);
 }
 
@@ -176,7 +176,7 @@ fn recursive_schemas_stop() {
     let cfg = load(&import(s, "n").unwrap());
     let body = &cfg.routes[0].body;
     assert!(body.contains("null"), "depth limit reached: {body}");
-    let looped = Generator { spec: &serde_yaml::from_str(s).unwrap() };
+    let looped = Generator { spec: &yaml_serde::from_str(s).unwrap() };
     assert!(looped.resolve(&json!({ "$ref": "#/components/schemas/Loop" })).is_null());
 }
 
@@ -221,7 +221,7 @@ fn rejects_what_it_cannot_read() {
 
 #[test]
 fn json_pointer_escapes() {
-    let s: Value = serde_yaml::from_str("components: { schemas: { 'a/b~c': { type: boolean } } }").unwrap();
+    let s: Value = yaml_serde::from_str("components: { schemas: { 'a/b~c': { type: boolean } } }").unwrap();
     let g = Generator { spec: &s };
     assert_eq!(g.resolve(&json!({ "$ref": "#/components/schemas/a~1b~0c" }))["type"], "boolean");
 }
@@ -230,16 +230,16 @@ fn json_pointer_escapes() {
 
 fn v2(body: &str) -> Value {
     let doc = format!("swagger: '2.0'\ninfo: {{ title: T, version: '1' }}\n{body}");
-    let cfg = to_config(&serde_yaml::from_str(&doc).unwrap()).unwrap();
+    let cfg = to_config(&yaml_serde::from_str(&doc).unwrap()).unwrap();
     // Every generated config must load.
-    load(&serde_yaml::to_string(&cfg).unwrap());
+    load(&yaml_serde::to_string(&cfg).unwrap());
     cfg
 }
 
 #[test]
 fn swagger2_and_openapi3_samples_give_the_same_config() {
-    let v3 = to_config(&serde_yaml::from_str(SAMPLE).unwrap()).unwrap();
-    let v2 = to_config(&serde_yaml::from_str(SAMPLE_V2).unwrap()).unwrap();
+    let v3 = to_config(&yaml_serde::from_str(SAMPLE).unwrap()).unwrap();
+    let v2 = to_config(&yaml_serde::from_str(SAMPLE_V2).unwrap()).unwrap();
     assert_eq!(v3, v2);
     let header = import(SAMPLE_V2, "orders-api-swagger2.yaml").unwrap();
     assert!(header.lines().nth(1).unwrap().ends_with("(Swagger 2.0)"), "{header}");
@@ -348,7 +348,7 @@ parameters:
 definitions:
   Echo: { type: object, properties: { ref: { type: string }, note: { type: string } } }
 "#);
-    let cfg = load(&serde_yaml::to_string(&cfg).unwrap());
+    let cfg = load(&yaml_serde::to_string(&cfg).unwrap());
     let (_, body) = send(&cfg, "POST", "/json", &[], r#"{"ref":"j-1","note":"x"}"#).await;
     let o = json(&body);
     assert_eq!(o["ref"], "j-1", "required body field echoed");
@@ -596,7 +596,7 @@ async fn swagger2_every_type_and_constraint() {
 fn openapi3_headers_and_exclusive_bounds_too() {
     // The same handling applies to OpenAPI 3: 3.0 uses flag bounds, 3.1 numeric ones.
     let cfg = to_config(
-        &serde_yaml::from_str(
+        &yaml_serde::from_str(
             r#"
 openapi: 3.0.3
 info: { title: T, version: '1' }
@@ -638,7 +638,7 @@ paths:
 
 #[test]
 fn number_helpers() {
-    let s = |y: &str| -> Value { serde_yaml::from_str(y).unwrap() };
+    let s = |y: &str| -> Value { yaml_serde::from_str(y).unwrap() };
     assert_eq!(integer(&s("{ minimum: 5, maximum: 1 }")), "{{random.int(5, 5)}}", "inverted bounds collapse");
     assert_eq!(
         integer(&s("{ format: int32, minimum: -9999999999 }")),
