@@ -14,7 +14,7 @@ but with **capacity, queueing, latency and failures you control**, even mid-test
 ![Prometheus](https://img.shields.io/badge/metrics-Prometheus-e6522c?logo=prometheus&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Why](#-why) · [Compared](#-compared-to-other-tools) · [Quick start](#-quick-start) · [OpenAPI import](#-start-from-an-openapi-spec) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Templates](#-response-templates) · [Variants](#-response-variants) · [Per-route limits](#-per-route-limits) · [Pods](#-several-pods-behind-a-load-balancer) · [Network faults](#-network-faults) · [Live changes](#-change-it-while-the-test-runs) · [Timeline](#%EF%B8%8F-timeline) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Metrics](#-metrics)
+[Why](#-why) · [Compared](#-compared-to-other-tools) · [Quick start](#-quick-start) · [OpenAPI import](#-start-from-an-openapi-spec) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Templates](#-response-templates) · [Variants](#-response-variants) · [Per-route limits](#-per-route-limits) · [Pods](#-several-pods-behind-a-load-balancer) · [Network faults](#-network-faults) · [Live changes](#-change-it-while-the-test-runs) · [Timeline](#%EF%B8%8F-timeline) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Request log](#-request-log) · [Metrics](#-metrics) · [Performance](#-performance)
 
 </div>
 
@@ -67,7 +67,7 @@ Error responses, hangs, one stuck pod among healthy ones, work that goes on afte
 <td valign="top">
 
 **📈 Observable**<br>
-Prometheus metrics for outcomes, in-flight and queued requests, latency and queue wait, and the current limits.
+Prometheus metrics for outcomes, slots, queues, latency, pods and the current limits, plus an optional log line for every request.
 
 </td>
 </tr>
@@ -157,6 +157,13 @@ $ curl -s 127.0.0.1:8080/v1/customers/42
 ```
 
 Point your app's dependency URL at `http://<chokepoint-host>:8080`.
+
+**To see everything at once**, take the [tour](examples/tour): a server config that uses every feature, and a script that tries each one while the server logs every request.
+
+```bash
+./target/release/chokepoint examples/tour/config.yaml     # one terminal
+python3 examples/tour/tour.py                              # another
+```
 
 <details>
 <summary><b>🧰 Make targets</b></summary>
