@@ -985,3 +985,28 @@ async fn request_log_does_not_change_responses() {
     assert_eq!(counter(&st, "ok"), 1);
     assert_eq!(counter(&st, "not_found"), 1);
 }
+
+#[test]
+fn chosen_response_is_labelled_for_the_request_log() {
+    let st = state(
+        "routes:
+  - path: /orders
+    responses:
+      - { when: { body.amount: { gt: 100 } }, status: 402 }
+      - { when: { header.x-scenario: decline }, status: 422 }
+      - { weight: 1 }",
+    );
+    let cfg = st.cfg.load();
+    let compiled = cfg.routes[0].compiled.as_ref().unwrap();
+    let label = |headers: &HeaderMap, body: &str| {
+        let ctx = template::Ctx::new("POST", "/orders", None, &[], headers, body.as_bytes());
+        compiled.select(&ctx).label.clone()
+    };
+    let none = HeaderMap::new();
+    let mut decline = HeaderMap::new();
+    decline.insert("x-scenario", "decline".parse().unwrap());
+    assert_eq!(label(&none, r#"{"amount":500}"#), "responses[0]");
+    assert_eq!(label(&decline, r#"{"amount":5}"#), "responses[1]");
+    assert_eq!(label(&none, r#"{"amount":5}"#), "responses[2]");
+    assert_eq!(compiled.default.label, "default");
+}

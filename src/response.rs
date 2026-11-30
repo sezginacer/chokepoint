@@ -126,7 +126,8 @@ pub fn compile_route(r: &Route) -> Result<CompiledRoute, String> {
             body: v.body.as_deref().unwrap_or(&r.body),
             latency: v.latency.as_ref(),
         };
-        let compiled = compile_response(&what, &params, &echo, spec)?;
+        let mut compiled = compile_response(&what, &params, &echo, spec)?;
+        compiled.label = format!("responses[{i}]");
         match (&v.when, v.weight) {
             (Some(when), None) => {
                 conditional.push((matching::compile(when, &params).map_err(|e| format!("{what}: {e}"))?, compiled))

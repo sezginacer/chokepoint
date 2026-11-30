@@ -9,7 +9,13 @@ version may change the config format; such changes are listed here.
 
 ## [0.3.1] - 2026-11-30
 
+### Fixed
+- The request log showed `response=default` even when a variant answered; it now names
+  the variant (`responses[0]`, …).
+
 ### Changed
+- macOS release binaries are cross-compiled on Linux with `cargo-zigbuild`, so releases no
+  longer wait for a hosted macOS runner.
 - README: the table of contents links the request log and performance sections, the
   feature cards mention the request log and per-pod metrics, and the quick start points
   to the tour.
