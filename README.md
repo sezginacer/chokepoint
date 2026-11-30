@@ -89,6 +89,25 @@ Templates that echo the request, generators for ids, numbers and dates, and vari
 
 ## 🚀 Quick start
 
+**Download a binary** from the [latest release](https://github.com/sezginacer/chokepoint/releases/latest). Each archive holds the `chokepoint` binary, this README, the example config, sample OpenAPI specs and the k6 scenario.
+
+| System | Archive |
+|---|---|
+| Linux x86_64 (static, any distribution) | `chokepoint-v<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux ARM64 (static) | `chokepoint-v<version>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS Apple Silicon | `chokepoint-v<version>-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `chokepoint-v<version>-x86_64-apple-darwin.tar.gz` |
+
+```bash
+gh release download --repo sezginacer/chokepoint --pattern '*x86_64-unknown-linux-musl.tar.gz*'
+shasum -a 256 -c chokepoint-*.sha256
+tar -xzf chokepoint-*.tar.gz && cd chokepoint-*/
+./chokepoint config.yaml
+```
+
+> [!NOTE]
+> The macOS binaries are not signed. If macOS blocks a binary you downloaded with a browser, run `xattr -d com.apple.quarantine chokepoint` once.
+
 **With Cargo** (Rust 1.85 or newer):
 
 ```bash

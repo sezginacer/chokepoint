@@ -2,59 +2,54 @@
 
 All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and the project uses [Semantic Versioning](https://semver.org/).
+and the project uses [Semantic Versioning](https://semver.org/). Before 1.0, a minor
+version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
-### Added
-- Response templates: path, query, header and JSON or form body fields with
-  `{{ source | filter }}`, compiled at config load and escaped by default.
-- Templated response header values.
-- Response variants: conditional (`when` with eq, ne, gt, gte, lt, lte, in, not_in,
-  contains, matches, exists) and weighted, inheriting from the route; `echo_headers`.
-- Timeline: scheduled patches and resets, started with chokepoint or via
-  `POST /__admin/timeline/start`; `k6/degrade.js` gains `MODE=timeline`.
-- Network faults: connection reset, truncated bodies and throttled bodies.
-- `chokepoint import spec.yaml`: generates a config from an OpenAPI 3 spec, with
-  templates built from schemas, request echoing, and documented error responses as
-  variants triggered by `X-Chokepoint-Response`. `make import`, `now.date` generator.
-- `chokepoint import` reads Swagger 2.0 too, giving the same config as the equivalent
-  OpenAPI 3 document; response `headers` become route headers; `exclusiveMinimum` and
-  `exclusiveMaximum` in both forms, `multipleOf`, `maxItems`, `additionalProperties`,
-  `int32`, `ipv6`, `binary` and `password` are handled.
-
-### Fixed (import)
-- A string schema with `maxLength: 0` crashed the importer.
-- Per-route `capacity` and `rate_limit`, checked before the service-wide limits, with
-  separate rejection counters, per-route gauges and state that survives config changes.
-- Template generators with arguments: `random.int`, `random.float`, `random.bool`,
-  `random.string`, `random.hex`, `random.digits`, `random.uuid`, `random.pick`, `seq`,
-  `now.ms`, `now.s` and `now.iso` with an offset.
-- Dockerfile, Docker Compose setup with Prometheus, Makefile and CI.
-- Tests for the capacity model, rate limit, latency, metrics, config validation and the
-  HTTP API (71 in total, about 96% line coverage), and a CI coverage job that fails under 90%.
-
-### Fixed
-- Response header values were never templated.
-
-### Changed
-- Code split by job: `service` (the simulated service), `admin` (admin API), `timeline`,
-  `response` (compiled responses and variant selection) and `metrics` (enum-based counters).
-- A request's template context is built once, so the body is parsed at most once.
-
-### Fixed
-- Two config changes at the same time (a timeline step and a PATCH, say) could each start
-  from the old config, so one of them was silently lost. Changes are now applied one at a time.
-- A timeline step that no longer applied was still reported as applied; it now shows as
-  skipped, with the reason, and is counted in `chokepoint_timeline_skipped_steps`.
-
 ## [0.1.0] - 2026-11-30
 
-### Added
-- Capacity model: concurrency slots, bounded queue and queue timeout.
-- Token-bucket rate limit.
-- Latency distributions (`fixed`, `uniform`, `normal`, `lognormal`) and a load curve.
+The first release.
+
+### Capacity and limits
+- Concurrency slots, a bounded queue and a queue timeout, so latency rises on its own
+  once the load passes capacity.
+- Token-bucket rate limit with burst and `Retry-After`.
+- Per-route `capacity` and `rate_limit`, checked before the service-wide ones, with route
+  state that survives config changes.
+
+### Latency and faults
+- Latency distributions: `fixed`, `uniform`, `normal` and `lognormal`, plus a load curve
+  that adds latency as in-flight requests grow.
 - Error and hang injection, globally and per route.
-- Admin API for changing the config while a test runs.
-- Prometheus metrics.
-- k6 scenario that degrades the dependency mid-test and reports each phase.
+- Network faults: connection reset, truncated bodies and throttled bodies.
+
+### Responses
+- Templates in bodies and header values: path, query, header and JSON or form body
+  fields with `{{ source | filter }}`, compiled when the config loads and escaped by default.
+- Generators with arguments: `random.int`, `random.float`, `random.bool`,
+  `random.string`, `random.hex`, `random.digits`, `random.uuid`, `random.pick`, `seq`,
+  and `now.ms`, `now.s`, `now.iso`, `now.date` with an offset.
+- Response variants, chosen by conditions on the request (`eq`, `ne`, `gt`, `gte`, `lt`,
+  `lte`, `in`, `not_in`, `contains`, `matches`, `exists`) or by weight; `echo_headers`.
+
+### Changing behaviour during a test
+- Admin API: patch, replace or reload the config while a test runs; changes are applied
+  one at a time and checked before they take effect.
+- Timeline: scheduled patches and resets, started with chokepoint or with
+  `POST /__admin/timeline/start`; skipped steps are reported with the reason.
+
+### OpenAPI import
+- `chokepoint import spec.yaml` writes a config from an OpenAPI 3.0, 3.1 or Swagger 2.0
+  document: routes, schema-based bodies, response headers, request echoing, and every
+  documented error as a variant sent on `X-Chokepoint-Response: <status>`.
+
+### Observability and tooling
+- Prometheus metrics for outcomes, network faults, slots, queues, latency, limits,
+  per-route state and timeline progress; `/__admin/stats`.
+- k6 scenario that degrades the dependency mid-test and reports each phase separately.
+- Dockerfile, Docker Compose setup with Prometheus, Makefile, CI with a coverage gate,
+  and release binaries for Linux (static) and macOS.
+
+[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/sezginacer/chokepoint/releases/tag/v0.1.0
