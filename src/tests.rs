@@ -556,3 +556,79 @@ fn matchers() {
         assert_eq!(matching::all_match(&conds, &ctx), *expected, "{when} on {body}");
     }
 }
+
+// ---------- timeline ----------
+
+const TIMELINE: &str = "
+capacity: { max_concurrency: 50 }
+routes: [{ path: /a }]
+timeline:
+  autostart: false
+  steps:
+    - { at: 1s, patch: { capacity: { max_concurrency: 7 } } }
+    - { at: 3s, reset: true }
+";
+
+fn max_concurrency(st: &AppState) -> usize {
+    st.cfg.load().capacity.max_concurrency
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeline_applies_steps_then_resets() {
+    let st = state(TIMELINE);
+    assert_eq!(get(&st, "/__admin/timeline").await.json()["running"], false);
+
+    let r = call(&st, "POST", "/__admin/timeline/start", &[], "").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!((r.json()["running"].as_bool(), r.json()["total"].as_u64()), (Some(true), Some(2)));
+
+    tokio::time::sleep(Duration::from_millis(999)).await;
+    assert_eq!(max_concurrency(&st), 50);
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    until(|| max_concurrency(&st) == 7).await;
+
+    // a manual change in between is fine; reset goes back to the start config
+    call(&st, "PATCH", "/__admin/config", &[], r#"{"capacity":{"max_concurrency":9}}"#).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    until(|| max_concurrency(&st) == 50).await;
+
+    let s = get(&st, "/__admin/timeline").await.json();
+    until(|| !get_running(&st)).await;
+    assert_eq!(s["applied"], 2);
+    assert_eq!(s["steps"][0]["applied"], true);
+    let m = get(&st, "/metrics").await.body;
+    assert!(m.contains("chokepoint_timeline_applied_steps 2"));
+    assert!(m.contains("chokepoint_timeline_running 0"));
+}
+
+fn get_running(st: &AppState) -> bool {
+    st.timeline.lock().unwrap().task.as_ref().is_some_and(|t| !t.is_finished())
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeline_stop_and_restart() {
+    let st = state(TIMELINE);
+    call(&st, "POST", "/__admin/timeline/start", &[], "").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let r = call(&st, "POST", "/__admin/timeline/stop", &[], "").await;
+    assert_eq!(r.json()["running"], false);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(max_concurrency(&st), 50, "a stopped timeline applies nothing");
+
+    // starting again begins from zero; starting twice replaces the first run
+    call(&st, "POST", "/__admin/timeline/start", &[], "").await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    call(&st, "POST", "/__admin/timeline/start", &[], "").await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(max_concurrency(&st), 50, "the restart pushed step 1 to t=1.6s");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    until(|| max_concurrency(&st) == 7).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeline_start_needs_steps() {
+    let st = state("routes: [{ path: /a }]");
+    let r = call(&st, "POST", "/__admin/timeline/start", &[], "").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&st, "POST", "/__admin/timeline/stop", &[], "").await.status, StatusCode::OK);
+}

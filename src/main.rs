@@ -26,6 +26,16 @@ struct AppState {
     bucket: TokenBucket,
     metrics: Metrics,
     config_path: Option<PathBuf>,
+    timeline: std::sync::Mutex<TimelineRun>,
+}
+
+/// The running timeline, if any.
+#[derive(Default)]
+struct TimelineRun {
+    task: Option<tokio::task::JoinHandle<()>>,
+    started: Option<Instant>,
+    steps: Vec<config::TimelineStep>,
+    applied: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 type St = State<Arc<AppState>>;
@@ -54,7 +64,12 @@ async fn main() {
         cfg.routes.len()
     );
 
-    let app = app(new_state(cfg, config_path));
+    let autostart = cfg.timeline.autostart && !cfg.timeline.steps.is_empty();
+    let state = new_state(cfg, config_path);
+    if autostart {
+        start_timeline(&state);
+    }
+    let app = app(state);
     let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| {
         eprintln!("cannot listen on {listen}: {e}");
         std::process::exit(1);
@@ -69,6 +84,7 @@ fn new_state(cfg: Config, config_path: Option<PathBuf>) -> Arc<AppState> {
         bucket: TokenBucket::default(),
         metrics: Metrics::default(),
         config_path,
+        timeline: Default::default(),
     })
 }
 
@@ -77,6 +93,9 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/__admin/config", get(get_config).put(put_config).patch(patch_config))
         .route("/__admin/reload", post(reload_config))
         .route("/__admin/stats", get(stats))
+        .route("/__admin/timeline", get(timeline_status))
+        .route("/__admin/timeline/start", post(timeline_start))
+        .route("/__admin/timeline/stop", post(timeline_stop))
         .route("/metrics", get(metrics))
         .fallback(handle)
         .with_state(state)
@@ -236,7 +255,13 @@ fn json(code: StatusCode, body: &str) -> Response {
 
 // ---------- admin ----------
 
-fn apply(st: &AppState, mut new: Config, how: &str) -> Response {
+fn apply(st: &AppState, new: Config, how: &str) -> Response {
+    install(st, new, how);
+    Json(&**st.cfg.load()).into_response()
+}
+
+/// Makes `new` the live config, keeping route state and waking waiters.
+fn install(st: &AppState, mut new: Config, how: &str) {
     new.carry_over_route_state(&st.cfg.load());
     println!(
         "config {how}: max_concurrency={} queue_size={} queue_timeout_ms={} rate_limit_rps={} load_steps={} routes={}",
@@ -253,7 +278,6 @@ fn apply(st: &AppState, mut new: Config, how: &str) -> Response {
     for r in &st.cfg.load().routes {
         r.state.gate.wake_all();
     }
-    Json(&**st.cfg.load()).into_response()
 }
 
 fn bad_request(msg: String) -> Response {
@@ -278,9 +302,7 @@ async fn patch_config(State(st): St, body: Bytes) -> Response {
         Ok(v) => v,
         Err(e) => return bad_request(e.to_string()),
     };
-    let mut current = serde_json::to_value(&**st.cfg.load()).unwrap();
-    config::merge(&mut current, patch);
-    match serde_json::from_value::<Config>(current).map_err(|e| e.to_string()).and_then(Config::validate) {
+    match st.cfg.load().patched(patch) {
         Ok(c) => apply(&st, c, "patched"),
         Err(e) => bad_request(e),
     }
@@ -320,6 +342,92 @@ async fn stats(State(st): St) -> Response {
 }
 
 async fn metrics(State(st): St) -> Response {
-    let body = st.metrics.render(&st.gate, &st.cfg.load());
+    let mut body = st.metrics.render(&st.gate, &st.cfg.load());
+    let (running, applied) = {
+        let run = st.timeline.lock().unwrap();
+        (run.task.as_ref().is_some_and(|t| !t.is_finished()), run.applied.load(SeqCst))
+    };
+    body.push_str(&format!(
+        "# HELP chokepoint_timeline_running 1 while a timeline is running.\n# TYPE chokepoint_timeline_running gauge\n\
+         chokepoint_timeline_running {}\n\
+         # HELP chokepoint_timeline_applied_steps Timeline steps applied since it last started.\n\
+         # TYPE chokepoint_timeline_applied_steps gauge\nchokepoint_timeline_applied_steps {applied}\n",
+        u8::from(running)
+    ));
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
+}
+
+// ---------- timeline ----------
+
+/// (Re)starts the timeline of the current config from zero. The config at this moment
+/// is what `reset` steps go back to.
+fn start_timeline(st: &Arc<AppState>) {
+    let base = (**st.cfg.load()).clone();
+    let steps = base.timeline.steps.clone();
+    let mut run = st.timeline.lock().unwrap();
+    if let Some(t) = run.task.take() {
+        t.abort();
+    }
+    let started = Instant::now();
+    let applied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    println!("timeline started: {} steps", steps.len());
+    let task = {
+        let (st, steps, applied) = (st.clone(), steps.clone(), applied.clone());
+        tokio::spawn(async move {
+            for (i, step) in steps.iter().enumerate() {
+                tokio::time::sleep_until(started + step.at.0).await;
+                let how = format!("by timeline step {}/{} at {}", i + 1, steps.len(), step.at);
+                let next = match &step.patch {
+                    Some(p) if !step.reset => st.cfg.load().patched(p.clone()),
+                    _ => Ok(base.clone()),
+                };
+                match next {
+                    Ok(c) => install(&st, c, &how),
+                    Err(e) => eprintln!("timeline step {} at {} skipped: {e}", i + 1, step.at),
+                }
+                applied.store(i + 1, SeqCst);
+            }
+            println!("timeline finished");
+        })
+    };
+    *run = TimelineRun { task: Some(task), started: Some(started), steps, applied };
+}
+
+fn timeline_json(st: &AppState) -> serde_json::Value {
+    let run = st.timeline.lock().unwrap();
+    let applied = run.applied.load(SeqCst);
+    let steps: Vec<_> = run
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| serde_json::json!({ "at": s.at, "applied": i < applied, "reset": s.reset, "patch": s.patch }))
+        .collect();
+    serde_json::json!({
+        "running": run.task.as_ref().is_some_and(|t| !t.is_finished()),
+        "elapsed_s": run.started.map(|s| s.elapsed().as_secs_f64()),
+        "applied": applied,
+        "total": run.steps.len(),
+        "steps": steps,
+        "configured_steps": st.cfg.load().timeline.steps.len(),
+    })
+}
+
+async fn timeline_status(State(st): St) -> Response {
+    Json(timeline_json(&st)).into_response()
+}
+
+async fn timeline_start(State(st): St) -> Response {
+    if st.cfg.load().timeline.steps.is_empty() {
+        return bad_request("the current config has no timeline steps".into());
+    }
+    start_timeline(&st);
+    Json(timeline_json(&st)).into_response()
+}
+
+async fn timeline_stop(State(st): St) -> Response {
+    if let Some(t) = st.timeline.lock().unwrap().task.take() {
+        t.abort();
+        println!("timeline stopped");
+    }
+    Json(timeline_json(&st)).into_response()
 }
