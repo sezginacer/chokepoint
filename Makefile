@@ -1,6 +1,7 @@
 CONFIG  ?= config.yaml
 RATE    ?= 300
 PHASE_S ?= 60
+MODE    ?= patch
 APP_URL ?=
 MOCK_URL ?= http://127.0.0.1:8080
 SPEC    ?=
@@ -38,8 +39,8 @@ import: build ## Write OUT (default config.generated.yaml) from the OpenAPI spec
 	@test -n "$(SPEC)" || { echo "usage: make import SPEC=api.yaml [OUT=file.yaml]"; exit 2; }
 	./target/release/chokepoint import $(SPEC) -o $(OUT)
 
-load: ## Run the k6 degrade scenario (APP_URL, MOCK_URL, RATE, PHASE_S)
-	k6 run -e MOCK_URL=$(MOCK_URL) -e RATE=$(RATE) -e PHASE_S=$(PHASE_S) $(if $(APP_URL),-e APP_URL=$(APP_URL)) k6/degrade.js
+load: ## Run the k6 degrade scenario (APP_URL, MOCK_URL, RATE, PHASE_S, MODE)
+	k6 run -e MOCK_URL=$(MOCK_URL) -e RATE=$(RATE) -e PHASE_S=$(PHASE_S) -e MODE=$(MODE) $(if $(APP_URL),-e APP_URL=$(APP_URL)) k6/degrade.js
 
 docker: ## Build the Docker image
 	docker build -t chokepoint:local .

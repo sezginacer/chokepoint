@@ -127,7 +127,8 @@ Point your app's dependency URL at `http://<chokepoint-host>:8080`.
 |---|---|
 | `make run` | Build and run with `CONFIG` (default `config.yaml`) |
 | `make check` | Format check, clippy and tests, the same as CI |
-| `make load` | Run the k6 scenario. Takes `APP_URL`, `MOCK_URL`, `RATE`, `PHASE_S` |
+| `make coverage` | Line coverage report (needs [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)) |
+| `make load` | Run the k6 scenario. Takes `APP_URL`, `MOCK_URL`, `RATE`, `PHASE_S`, `MODE` |
 | `make import SPEC=api.yaml` | Write `config.generated.yaml` from an OpenAPI spec (`OUT=` to choose the file) |
 | `make docker` | Build the Docker image |
 | `make up` / `make down` | Start or stop chokepoint and Prometheus with Docker Compose |
@@ -140,8 +141,8 @@ If the dependency has an OpenAPI 3 (3.0, 3.1) or Swagger 2.0 document, generate 
 
 ```bash
 chokepoint import api.yaml -o config.yaml
-# or with Docker
-docker run --rm -v "$PWD:/w" chokepoint import /w/api.yaml -o /w/config.yaml
+# or with Docker (--user lets the container write into your folder)
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/w" chokepoint import /w/api.yaml -o /w/config.yaml
 ```
 
 `-o` does not overwrite an existing file unless you add `--force`. The result is an ordinary config, a starting point to edit. Templates, variants, limits and faults all work on it. Try it with [`examples/orders-api.yaml`](examples/orders-api.yaml), or its Swagger 2.0 twin [`examples/orders-api-swagger2.yaml`](examples/orders-api-swagger2.yaml), which gives the same config.
@@ -469,7 +470,7 @@ curl -X POST 127.0.0.1:8080/__admin/reload
 | `POST /__admin/timeline/stop` | Stops the timeline; the config stays as it is |
 | `GET /metrics` | Prometheus metrics |
 
-`PATCH` and `PUT` accept JSON or YAML. Invalid values, including misspelled field names, return `400` and leave the config unchanged.
+`PATCH` and `PUT` accept JSON or YAML. Invalid values, including misspelled field names, return `400` and leave the config unchanged. Changes are applied one at a time, so a `PATCH` and a timeline step that arrive together cannot overwrite each other.
 
 ## ⏱️ Timeline
 
@@ -492,7 +493,8 @@ timeline:
 - `at` is the time since the timeline started: `1500ms`, `90s`, `2m`, `1h`, or a number of seconds.
 - `patch` is applied like `PATCH /__admin/config`, so route counters carry over.
 - `reset` goes back to the config as it was when the timeline started.
-- Each step is tried when the config loads. A step that would produce an invalid config is rejected at once, not halfway through your test.
+- Each step is tried when the config loads, and again on every later change: a step that would produce an invalid config is rejected at once, not halfway through your test. A `PATCH` that would make a configured step invalid is refused for the same reason.
+- If a running timeline's step no longer applies (say, a `PUT` replaced the config and its timeline), the step is skipped and `GET /__admin/timeline` shows why.
 
 Start the timeline from your load test so both clocks line up. `k6/degrade.js` does this with `MODE=timeline`, in k6's `setup()`.
 
