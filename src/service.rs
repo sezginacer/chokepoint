@@ -51,9 +51,20 @@ pub async fn handle(
             Err(e) => return reject(m, Scope::Route, e, cap.reject_status),
         },
     };
-    let (_permit, in_flight) = match st.gate.acquire(&cfg.capacity, || st.cfg.load().capacity.max_concurrency).await {
+    // The load balancer picks a pod; the request then waits in that pod's queue.
+    let pods = st.pods.load_full();
+    let pod_index = sim::pick_pod(cfg.pods.balancer, &pods, &st.next_pod);
+    let pod = &pods[pod_index];
+    pod.requests.fetch_add(1, SeqCst);
+    let pod_override = cfg.pods.override_for(pod_index);
+    let pod_capacity = cfg.pods.capacity(pod_index, &cfg.capacity);
+    let live_max = || {
+        let c = st.cfg.load();
+        c.pods.capacity(pod_index, &c.capacity).max_concurrency
+    };
+    let (_permit, in_flight) = match pod.gate.acquire(pod_capacity, live_max).await {
         Ok(p) => p,
-        Err(e) => return reject(m, Scope::Service, e, cfg.capacity.reject_status),
+        Err(e) => return reject(m, Scope::Service, e, pod_capacity.reject_status),
     };
     m.queue_wait.observe(arrived.elapsed());
 
@@ -64,8 +75,14 @@ pub async fn handle(
     let ctx = template::Ctx::new(method.as_str(), uri.path(), uri.query(), &params, &headers, &body);
     let chosen = compiled.select(&ctx);
 
-    let errors = route.errors.as_ref().unwrap_or(&cfg.errors);
-    let latency = chosen.latency.as_ref().or(route.latency.as_ref()).unwrap_or(&cfg.latency);
+    // A pod override wins: a sick pod is slow or faulty for every route it serves.
+    let errors = pod_override.and_then(|o| o.errors.as_ref()).or(route.errors.as_ref()).unwrap_or(&cfg.errors);
+    let latency = pod_override
+        .and_then(|o| o.latency.as_ref())
+        .or(chosen.latency.as_ref())
+        .or(route.latency.as_ref())
+        .unwrap_or(&cfg.latency);
+    let net = pod_override.and_then(|o| o.network.as_ref()).or(route.network.as_ref()).unwrap_or(&cfg.network);
     let delay_ms = sim::sample_ms(latency) + sim::load_extra_ms(&cfg.load_curve, in_flight);
     let roll: f64 = rand::random();
 
@@ -86,7 +103,7 @@ pub async fn handle(
         build_response(chosen, &ctx)
     };
     m.latency.observe(arrived.elapsed());
-    network::shape(resp, route.network.as_ref().unwrap_or(&cfg.network), m).await
+    network::shape(resp, net, m).await
 }
 
 pub fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Option<(&'a Route, Vec<(String, String)>)> {

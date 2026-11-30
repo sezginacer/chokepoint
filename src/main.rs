@@ -17,7 +17,7 @@ use arc_swap::ArcSwap;
 use axum::Router;
 use config::Config;
 use metrics::Metrics;
-use sim::{Gate, TokenBucket};
+use sim::{PodState, TokenBucket};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -26,7 +26,10 @@ struct AppState {
     cfg: ArcSwap<Config>,
     /// Held while the config is replaced, so two changes at once cannot overwrite each other.
     change_lock: Mutex<()>,
-    gate: Gate,
+    /// One entry per pod; existing pods keep their state when the count changes.
+    pods: ArcSwap<Vec<Arc<PodState>>>,
+    /// Round-robin position of the load balancer.
+    next_pod: std::sync::atomic::AtomicUsize,
     bucket: TokenBucket,
     metrics: Metrics,
     config_path: Option<PathBuf>,
@@ -51,12 +54,37 @@ impl AppState {
             new.routes.len()
         );
         let new = Arc::new(new);
+        self.resize_pods(new.pods.count);
         self.cfg.store(new.clone());
-        self.gate.wake_all();
+        for p in self.pods.load().iter() {
+            p.gate.wake_all();
+        }
         for r in &new.routes {
             r.state.gate.wake_all();
         }
         Ok(new)
+    }
+}
+
+impl AppState {
+    /// Grows or shrinks the pod list, keeping the pods that stay.
+    fn resize_pods(&self, count: usize) {
+        let current = self.pods.load();
+        if current.len() != count {
+            let mut pods: Vec<Arc<PodState>> = current.iter().take(count).cloned().collect();
+            pods.resize_with(count, Arc::default);
+            self.pods.store(Arc::new(pods));
+        }
+    }
+
+    /// Requests holding a slot, over all pods.
+    fn in_flight(&self) -> usize {
+        self.pods.load().iter().map(|p| p.gate.in_flight.load(std::sync::atomic::Ordering::SeqCst)).sum()
+    }
+
+    /// Requests waiting for a slot, over all pods.
+    fn queued(&self) -> usize {
+        self.pods.load().iter().map(|p| p.gate.queued.load(std::sync::atomic::Ordering::SeqCst)).sum()
     }
 }
 
@@ -159,8 +187,9 @@ fn run_import(args: &[String]) -> i32 {
 
 fn new_state(cfg: Config, config_path: Option<PathBuf>) -> Arc<AppState> {
     Arc::new(AppState {
+        pods: ArcSwap::from_pointee((0..cfg.pods.count).map(|_| Arc::default()).collect()),
+        next_pod: Default::default(),
         cfg: ArcSwap::from_pointee(cfg),
-        gate: Gate::default(),
         bucket: TokenBucket::default(),
         metrics: Metrics::default(),
         config_path,

@@ -76,9 +76,24 @@ async fn stats(State(st): St) -> Response {
             (r.key(), serde_json::json!({ "in_flight": g.in_flight.load(SeqCst), "queued": g.queued.load(SeqCst) }))
         })
         .collect();
+    let pods: Vec<_> = st
+        .pods
+        .load()
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            serde_json::json!({
+                "pod": i,
+                "in_flight": p.gate.in_flight.load(SeqCst),
+                "queued": p.gate.queued.load(SeqCst),
+                "requests": p.requests.load(SeqCst),
+            })
+        })
+        .collect();
     Json(serde_json::json!({
-        "in_flight": st.gate.in_flight.load(SeqCst),
-        "queued": st.gate.queued.load(SeqCst),
+        "in_flight": st.in_flight(),
+        "queued": st.queued(),
+        "pods": pods,
         "requests": counters,
         "network_faults": st.metrics.fault_counters().map(|(k, v)| (k.to_string(), serde_json::Value::from(v))).collect::<serde_json::Map<_, _>>(),
         "routes": routes,
@@ -87,7 +102,7 @@ async fn stats(State(st): St) -> Response {
 }
 
 async fn metrics(State(st): St) -> Response {
-    let body = st.metrics.render(&st.gate, &st.cfg.load(), timeline::gauges(&st));
+    let body = st.metrics.render(&st.pods.load(), &st.cfg.load(), timeline::gauges(&st));
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 

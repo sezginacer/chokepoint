@@ -4,8 +4,9 @@
 //! storage, /__admin/stats and /metrics follow from that.
 
 use crate::config::{Config, Route};
-use crate::sim::Gate;
+use crate::sim::PodState;
 use std::fmt::Write;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
@@ -125,6 +126,8 @@ pub struct Metrics {
 
 /// Name, help text and how to read the value from a route.
 type RouteGauge = (&'static str, &'static str, fn(&Route) -> f64);
+/// Name, metric type, help text and how to read the value from a pod.
+type PodSeries = (&'static str, &'static str, &'static str, fn(&PodState) -> u64);
 
 impl Metrics {
     pub fn count(&self, o: Outcome) {
@@ -151,7 +154,8 @@ impl Metrics {
         NetFault::ALL.into_iter().map(|f| (f.name(), self.fault_count(f)))
     }
 
-    pub fn render(&self, gate: &Gate, cfg: &Config, timeline: TimelineGauges) -> String {
+    pub fn render(&self, pods: &[Arc<PodState>], cfg: &Config, timeline: TimelineGauges) -> String {
+        let sum = |f: fn(&PodState) -> usize| pods.iter().map(|p| f(p)).sum::<usize>() as f64;
         let mut out = String::new();
         out.push_str(
             "# HELP chokepoint_requests_total Requests by outcome.\n# TYPE chokepoint_requests_total counter\n",
@@ -168,8 +172,9 @@ impl Metrics {
         }
 
         let gauges = [
-            ("chokepoint_in_flight", "Requests holding a slot.", gate.in_flight.load(SeqCst) as f64),
-            ("chokepoint_queued", "Requests waiting for a slot.", gate.queued.load(SeqCst) as f64),
+            ("chokepoint_in_flight", "Requests holding a slot, over all pods.", sum(|p| p.gate.in_flight.load(SeqCst))),
+            ("chokepoint_queued", "Requests waiting for a slot, over all pods.", sum(|p| p.gate.queued.load(SeqCst))),
+            ("chokepoint_config_pods", "Configured number of pods.", cfg.pods.count as f64),
             (
                 "chokepoint_config_max_concurrency",
                 "Configured slot count (0 = unlimited).",
@@ -191,6 +196,26 @@ impl Metrics {
         ];
         for (name, help, v) in gauges {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}");
+        }
+
+        if pods.len() > 1 {
+            let pod_series: [PodSeries; 3] = [
+                ("chokepoint_pod_in_flight", "gauge", "Requests holding one of the pod's slots.", |p| {
+                    p.gate.in_flight.load(SeqCst) as u64
+                }),
+                ("chokepoint_pod_queued", "gauge", "Requests waiting for one of the pod's slots.", |p| {
+                    p.gate.queued.load(SeqCst) as u64
+                }),
+                ("chokepoint_pod_requests_total", "counter", "Requests the load balancer sent to the pod.", |p| {
+                    p.requests.load(SeqCst)
+                }),
+            ];
+            for (name, kind, help, value) in pod_series {
+                let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+                for (i, p) in pods.iter().enumerate() {
+                    let _ = writeln!(out, "{name}{{pod=\"{i}\"}} {}", value(p));
+                }
+            }
         }
 
         let limited: Vec<&Route> = cfg.routes.iter().filter(|r| r.has_limits()).collect();
@@ -250,9 +275,9 @@ mod tests {
         m.latency.observe(Duration::from_millis(3));
         m.latency.observe(Duration::from_secs(2));
         m.latency.observe(Duration::from_secs(500));
-        let gate = Gate::default();
-        gate.queued.fetch_add(4, SeqCst);
-        let out = m.render(&gate, &Config::default(), TimelineGauges { running: true, applied: 2, skipped: 1 });
+        let pods = vec![Arc::new(PodState::default())];
+        pods[0].gate.queued.fetch_add(4, SeqCst);
+        let out = m.render(&pods, &Config::default(), TimelineGauges { running: true, applied: 2, skipped: 1 });
 
         for line in [
             "chokepoint_requests_total{outcome=\"ok\"} 3",

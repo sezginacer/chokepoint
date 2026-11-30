@@ -23,6 +23,8 @@ pub struct Config {
     pub errors: Errors,
     /// Default network faults for routes that do not override them.
     pub network: Network,
+    /// The service as several pods behind a load balancer; `capacity` then applies per pod.
+    pub pods: Pods,
     pub routes: Vec<Route>,
     /// Config changes applied at set times after the timeline starts.
     pub timeline: Timeline,
@@ -38,6 +40,7 @@ impl Default for Config {
             latency: Latency::default(),
             errors: Errors::default(),
             network: Network::default(),
+            pods: Pods::default(),
             routes: vec![],
             timeline: Timeline::default(),
         }
@@ -136,6 +139,90 @@ impl Default for Errors {
             hang_ms: 60_000,
         }
     }
+}
+
+/// The service as `count` pods behind a load balancer. Each pod has its own slots and
+/// queue (`capacity` is per pod); `overrides` make single pods slow, faulty or smaller.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Pods {
+    pub count: usize,
+    pub balancer: Balancer,
+    pub overrides: Vec<PodOverride>,
+}
+
+impl Default for Pods {
+    fn default() -> Self {
+        Self { count: 1, balancer: Balancer::RoundRobin, overrides: vec![] }
+    }
+}
+
+impl Pods {
+    pub fn override_for(&self, pod: usize) -> Option<&PodOverride> {
+        self.overrides.iter().find(|o| o.pod == pod)
+    }
+
+    /// The capacity of one pod: its override, or the service-wide setting.
+    pub fn capacity<'a>(&'a self, pod: usize, default: &'a Capacity) -> &'a Capacity {
+        self.override_for(pod).and_then(|o| o.capacity.as_ref()).unwrap_or(default)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Balancer {
+    RoundRobin,
+    Random,
+    LeastConnections,
+}
+
+/// Settings for one pod (numbered from 0) that replace the service-wide ones.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PodOverride {
+    pub pod: usize,
+    #[serde(default)]
+    pub latency: Option<Latency>,
+    #[serde(default)]
+    pub errors: Option<Errors>,
+    #[serde(default)]
+    pub network: Option<Network>,
+    #[serde(default)]
+    pub capacity: Option<Capacity>,
+}
+
+pub const MAX_PODS: usize = 1024;
+
+fn check_pods(p: &Pods) -> Result<(), String> {
+    if p.count == 0 || p.count > MAX_PODS {
+        return Err(format!("pods.count must be 1 to {MAX_PODS}, got {}", p.count));
+    }
+    for (i, o) in p.overrides.iter().enumerate() {
+        if o.pod >= p.count {
+            return Err(format!(
+                "pods.overrides[{i}]: pod {} does not exist; pods are numbered 0 to {}",
+                o.pod,
+                p.count - 1
+            ));
+        }
+        if p.overrides[..i].iter().any(|e| e.pod == o.pod) {
+            return Err(format!("pods.overrides[{i}]: pod {} is listed twice", o.pod));
+        }
+        let what = format!("pods.overrides[{i}] (pod {})", o.pod);
+        if let Some(l) = &o.latency {
+            check_latency(l).map_err(|e| format!("{what}: {e}"))?;
+        }
+        if let Some(e) = &o.errors {
+            check_errors(e).map_err(|e| format!("{what}: {e}"))?;
+        }
+        if let Some(n) = &o.network {
+            check_network(n).map_err(|e| format!("{what}: {e}"))?;
+        }
+        if let Some(c) = &o.capacity {
+            check_capacity(&format!("{what} capacity"), c)?;
+        }
+    }
+    Ok(())
 }
 
 /// Faults in how a response is delivered, rather than in what it says.
@@ -292,6 +379,7 @@ impl Config {
         check_latency(&self.latency)?;
         check_errors(&self.errors)?;
         check_network(&self.network)?;
+        check_pods(&self.pods)?;
         for r in &mut self.routes {
             if !r.path.starts_with('/') {
                 return Err(format!("route path must start with '/': {}", r.path));
@@ -540,6 +628,39 @@ mod tests {
                 "timeline step 2 (at 2s): unknown field",
             ),
             ("timeline: { steps: [{ at: soon, reset: true }] }", "bad duration"),
+        ] {
+            let e = err(yaml);
+            assert!(e.contains(expected), "{yaml}\n  expected '{expected}' in: {e}");
+        }
+    }
+
+    #[test]
+    fn pods() {
+        let c = from_yaml("routes: [{ path: /a }]").unwrap();
+        assert_eq!((c.pods.count, c.pods.balancer), (1, Balancer::RoundRobin), "one pod by default");
+        let c = from_yaml("pods: { count: 3, balancer: least_connections, overrides: [{ pod: 2, capacity: { max_concurrency: 1 } }] }").unwrap();
+        assert_eq!(c.pods.capacity(2, &c.capacity).max_concurrency, 1);
+        assert_eq!(c.pods.capacity(0, &c.capacity).max_concurrency, 100);
+        for (yaml, expected) in [
+            ("pods: { count: 0 }", "pods.count must be 1 to"),
+            ("pods: { count: 5000 }", "pods.count must be 1 to"),
+            ("pods: { count: 2, overrides: [{ pod: 2 }] }", "pod 2 does not exist; pods are numbered 0 to 1"),
+            ("pods: { count: 2, overrides: [{ pod: 1 }, { pod: 1 }] }", "listed twice"),
+            (
+                "pods: { count: 2, overrides: [{ pod: 1, latency: { dist: fixed, ms: -1 } }] }",
+                "pods.overrides[0] (pod 1): invalid latency",
+            ),
+            (
+                "pods: { count: 2, overrides: [{ pod: 1, errors: { error_rate: 2 } }] }",
+                "pods.overrides[0] (pod 1): error_rate",
+            ),
+            (
+                "pods: { count: 2, overrides: [{ pod: 1, network: { reset_rate: 2 } }] }",
+                "pods.overrides[0] (pod 1): reset_rate",
+            ),
+            ("pods: { count: 2, overrides: [{ pod: 1, capacity: { reject_status: 7 } }] }", "capacity.reject_status"),
+            ("pods: { balancer: weighted }", "unknown variant"),
+            ("pods: { count: 2, overrides: [{ pod: 1, slow: true }] }", "unknown field"),
         ] {
             let e = err(yaml);
             assert!(e.contains(expected), "{yaml}\n  expected '{expected}' in: {e}");
