@@ -1,7 +1,7 @@
 # Benchmarks
 
 How much load one chokepoint process carries, and how exactly it keeps the latency you
-configure. Measured on 2026-11-30 with chokepoint 0.1.1 (release build) on an Apple M1 Pro
+configure. Measured on 2026-11-30 with chokepoint 0.2.0 (release build) on an Apple M1 Pro
 (8 cores, 16 GB), with **k6 on the same machine**. k6 itself uses a large share of the CPU,
 so these are lower bounds for chokepoint.
 

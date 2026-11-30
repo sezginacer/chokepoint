@@ -33,7 +33,7 @@ chokepoint keeps the real API's paths and response bodies, and lets you decide h
 <td width="50%" valign="top">
 
 **🎛️ Capacity**<br>
-Slots processed at once, a bounded queue and a queue timeout. Past capacity, latency rises on its own because requests start to queue.
+Slots processed at once, a bounded queue and a queue timeout, for the service, per route, or per pod behind a load balancer. Past capacity, latency rises on its own because requests start to queue.
 
 </td>
 <td width="50%" valign="top">
@@ -53,7 +53,7 @@ A token bucket with burst. Excess requests get `429` and `Retry-After`.
 <td valign="top">
 
 **💥 Fault injection**<br>
-Error responses, hangs that hold a slot like a stuck worker, and network faults: dropped connections, cut-off bodies, slow transfers.
+Error responses, hangs, one stuck pod among healthy ones, work that goes on after the client gave up, and network faults: dropped connections, cut-off bodies, slow transfers.
 
 </td>
 </tr>
@@ -81,7 +81,7 @@ Templates that echo the request, generators for ids, numbers and dates, and vari
 <td valign="top">
 
 **📥 OpenAPI import**<br>
-`chokepoint import api.yaml` turns a spec into a ready config, with schema-based bodies and every documented error on call.
+`chokepoint import api.yaml` turns an OpenAPI 3 or Swagger 2.0 spec into a ready config, with schema-based bodies and every documented error on call.
 
 </td>
 </tr>
