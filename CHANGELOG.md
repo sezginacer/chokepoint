@@ -7,6 +7,13 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-30
+
+### Changed
+- README: the table of contents links the request log and performance sections, the
+  feature cards mention the request log and per-pod metrics, and the quick start points
+  to the tour.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added
@@ -84,7 +91,8 @@ The first release.
 - Dockerfile, Docker Compose setup with Prometheus, Makefile, CI with a coverage gate,
   and release binaries for Linux (static) and macOS.
 
-[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/sezginacer/chokepoint/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/sezginacer/chokepoint/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sezginacer/chokepoint/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/sezginacer/chokepoint/compare/v0.1.0...v0.1.1
