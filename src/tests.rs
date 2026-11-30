@@ -697,3 +697,28 @@ async fn network_throttle_limits_body_speed() {
     assert_eq!(s["network_faults"]["throttled"], 1);
     assert!(get(&st, "/metrics").await.body.contains("chokepoint_network_faults_total{kind=\"throttled\"} 1"));
 }
+
+// ---------- import command ----------
+
+#[test]
+fn import_command() {
+    let dir = std::env::temp_dir().join(format!("chokepoint-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out.yaml");
+    let s = |v: &str| v.to_string();
+
+    assert_eq!(run_import(&[]), 2, "spec missing");
+    assert_eq!(run_import(&[s("a"), s("-x"), s("b")]), 2, "unknown flag");
+    assert_eq!(run_import(&[s("does-not-exist.yaml")]), 1);
+    assert_eq!(run_import(&[s("examples/orders-api.yaml")]), 0, "to stdout");
+    assert_eq!(run_import(&[s("examples/orders-api.yaml"), s("-o"), out.display().to_string()]), 0);
+    assert!(load_file(&out).is_ok(), "the written file loads");
+    let again = [s("examples/orders-api.yaml"), s("-o"), out.display().to_string()];
+    assert_eq!(run_import(&again), 1, "an existing file is not overwritten");
+    assert_eq!(run_import(&[again.to_vec(), vec![s("--force")]].concat()), 0, "unless forced");
+    let bad_out = dir.join("missing-dir").join("out.yaml");
+    assert_eq!(run_import(&[s("examples/orders-api.yaml"), s("--output"), bad_out.display().to_string()]), 1);
+    std::fs::write(dir.join("sw.yaml"), "swagger: '2.0'").unwrap();
+    assert_eq!(run_import(&[dir.join("sw.yaml").display().to_string()]), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -1,0 +1,103 @@
+openapi: 3.0.3
+info:
+  title: Orders API
+  version: 1.4.0
+servers:
+  - url: https://api.example.com/v1
+paths:
+  /orders:
+    post:
+      summary: Create an order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customerId, items]
+              properties:
+                customerId: { type: string }
+                items:
+                  type: array
+                  items: { $ref: '#/components/schemas/OrderItem' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '400':
+          description: Invalid order
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: Too many requests
+  /orders/{orderId}:
+    parameters:
+      - { name: orderId, in: path, required: true, schema: { type: string } }
+    get:
+      summary: Get an order
+      responses:
+        '200':
+          description: The order
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '404':
+          description: Not found
+          content:
+            application/json:
+              example: { code: NOT_FOUND, message: "Order not found" }
+    delete:
+      responses:
+        '204': { description: Deleted }
+  /orders/latest:
+    get:
+      responses:
+        '200':
+          description: The most recent order
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+  /health:
+    get:
+      responses:
+        '200':
+          description: Up
+          content:
+            text/plain:
+              example: OK
+components:
+  schemas:
+    Order:
+      allOf:
+        - $ref: '#/components/schemas/OrderBase'
+        - type: object
+          properties:
+            status: { type: string, enum: [PENDING, PAID, SHIPPED] }
+            createdAt: { type: string, format: date-time }
+            deliveryDate: { type: string, format: date }
+    OrderBase:
+      type: object
+      properties:
+        orderId: { type: string }
+        id: { type: string, format: uuid }
+        customerId: { type: string }
+        total: { type: number, minimum: 1, maximum: 5000 }
+        quantity: { type: integer, minimum: 1, maximum: 10 }
+        express: { type: boolean }
+        contact: { type: string, format: email }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/OrderItem' }
+    OrderItem:
+      type: object
+      properties:
+        sku: { type: string, minLength: 8, maxLength: 8 }
+        price: { type: number }
+    Error:
+      type: object
+      properties:
+        code: { type: string, example: INVALID }
+        message: { type: string }

@@ -41,6 +41,7 @@ pub enum TimeFormat {
     Ms,
     Secs,
     Iso,
+    Date,
 }
 
 #[derive(Debug, Clone)]
@@ -153,11 +154,12 @@ pub fn parse(s: &str, parse_literal: impl Fn(&str) -> Result<Value, String>) -> 
             let start = args.first().map(|a| int_arg(a, "start")).transpose()?.unwrap_or(1);
             Gen::Seq { start: u64::try_from(start).map_err(|_| "seq: start must not be negative")? }
         }
-        "now.ms" | "now_ms" | "now.s" | "now.iso" => {
+        "now.ms" | "now_ms" | "now.s" | "now.iso" | "now.date" => {
             arity(0, 1)?;
             let format = match name {
                 "now.s" => TimeFormat::Secs,
                 "now.iso" => TimeFormat::Iso,
+                "now.date" => TimeFormat::Date,
                 _ => TimeFormat::Ms,
             };
             let offset_s = args.first().map(|a| int_arg(a, "offset in seconds")).transpose()?.unwrap_or(0);
@@ -169,7 +171,7 @@ pub fn parse(s: &str, parse_literal: impl Fn(&str) -> Result<Value, String>) -> 
         _ => {
             return Err(format!(
                 "unknown generator '{name}'. Use random.int, random.float, random.bool, random.string, \
-                 random.hex, random.digits, random.uuid, random.pick, seq, now.ms, now.s or now.iso"
+                 random.hex, random.digits, random.uuid, random.pick, seq, now.ms, now.s, now.iso or now.date"
             ));
         }
     };
@@ -245,6 +247,7 @@ impl Gen {
                     TimeFormat::Ms => Value::from(ms),
                     TimeFormat::Secs => Value::from(ms.div_euclid(1000)),
                     TimeFormat::Iso => Value::String(iso_utc(ms)),
+                    TimeFormat::Date => Value::String(iso_utc(ms)[..10].to_string()),
                 }
             }
         }

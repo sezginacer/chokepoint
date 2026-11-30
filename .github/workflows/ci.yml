@@ -38,11 +38,11 @@ jobs:
       - uses: taiki-e/install-action@cargo-llvm-cov
       - name: Measure (fails under 90% line coverage)
         run: |
-          cargo llvm-cov --locked --ignore-filename-regex 'src/tests\.rs' --lcov --output-path lcov.info --fail-under-lines 90
+          cargo llvm-cov --locked --ignore-filename-regex 'tests\.rs$' --lcov --output-path lcov.info --fail-under-lines 90
           {
             echo '### Coverage'
             echo '```'
-            cargo llvm-cov report --ignore-filename-regex 'src/tests\.rs' --summary-only
+            cargo llvm-cov report --ignore-filename-regex 'tests\.rs$' --summary-only
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7

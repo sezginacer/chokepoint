@@ -2,6 +2,7 @@ mod config;
 mod generators;
 mod matching;
 mod network;
+mod openapi;
 mod sim;
 mod template;
 #[cfg(test)]
@@ -48,7 +49,16 @@ fn load_file(path: &PathBuf) -> Result<Config, String> {
 
 #[tokio::main]
 async fn main() {
-    let config_path = std::env::args().nth(1).map(PathBuf::from);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            return;
+        }
+        Some("import") => std::process::exit(run_import(&args[1..])),
+        _ => {}
+    }
+    let config_path = args.first().map(PathBuf::from);
     let cfg = match &config_path {
         Some(p) => load_file(p).unwrap_or_else(|e| {
             eprintln!("{e}");
@@ -76,6 +86,57 @@ async fn main() {
         std::process::exit(1);
     });
     axum::serve(listener, app).await.unwrap();
+}
+
+const USAGE: &str = "chokepoint: simulates an external service for load testing
+
+Usage:
+  chokepoint [config.yaml]                          run the service
+  chokepoint import <openapi.yaml> [-o out.yaml] [--force]
+                                                    write a config from an OpenAPI 3 spec;
+                                                    --force overwrites an existing file";
+
+/// `chokepoint import spec.yaml [-o out.yaml] [--force]`; returns the exit code.
+fn run_import(args: &[String]) -> i32 {
+    let force = args.iter().any(|a| a == "--force");
+    let rest: Vec<&String> = args.iter().filter(|a| *a != "--force").collect();
+    let (spec, out) = match rest.as_slice() {
+        [spec] => (*spec, None),
+        [spec, flag, out] if *flag == "-o" || *flag == "--output" => (*spec, Some(*out)),
+        _ => {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+    };
+    if let Some(path) = out {
+        if !force && std::path::Path::new(path).exists() {
+            eprintln!("{path} already exists; add --force to overwrite it");
+            return 1;
+        }
+    }
+    let result = std::fs::read_to_string(spec)
+        .map_err(|e| format!("cannot read {spec}: {e}"))
+        .and_then(|text| openapi::import(&text, spec));
+    match (result, out) {
+        (Ok(yaml), None) => {
+            print!("{yaml}");
+            0
+        }
+        (Ok(yaml), Some(path)) => match std::fs::write(path, yaml) {
+            Ok(()) => {
+                eprintln!("wrote {path}");
+                0
+            }
+            Err(e) => {
+                eprintln!("cannot write {path}: {e}");
+                1
+            }
+        },
+        (Err(e), _) => {
+            eprintln!("{e}");
+            1
+        }
+    }
 }
 
 fn new_state(cfg: Config, config_path: Option<PathBuf>) -> Arc<AppState> {

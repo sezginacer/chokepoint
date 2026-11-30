@@ -15,6 +15,9 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Timeline: scheduled patches and resets, started with chokepoint or via
   `POST /__admin/timeline/start`; `k6/degrade.js` gains `MODE=timeline`.
 - Network faults: connection reset, truncated bodies and throttled bodies.
+- `chokepoint import spec.yaml`: generates a config from an OpenAPI 3 spec, with
+  templates built from schemas, request echoing, and documented error responses as
+  variants triggered by `X-Chokepoint-Response`. `make import`, `now.date` generator.
 - Per-route `capacity` and `rate_limit`, checked before the service-wide limits, with
   separate rejection counters, per-route gauges and state that survives config changes.
 - Template generators with arguments: `random.int`, `random.float`, `random.bool`,

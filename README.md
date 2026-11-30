@@ -14,7 +14,7 @@ but with **capacity, queueing, latency and failures you control**, even mid-test
 ![Prometheus](https://img.shields.io/badge/metrics-Prometheus-e6522c?logo=prometheus&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Why](#-why) · [Quick start](#-quick-start) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Templates](#-response-templates) · [Variants](#-response-variants) · [Per-route limits](#-per-route-limits) · [Network faults](#-network-faults) · [Live changes](#-change-it-while-the-test-runs) · [Timeline](#%EF%B8%8F-timeline) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Metrics](#-metrics)
+[Why](#-why) · [Quick start](#-quick-start) · [OpenAPI import](#-start-from-an-openapi-spec) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Templates](#-response-templates) · [Variants](#-response-variants) · [Per-route limits](#-per-route-limits) · [Network faults](#-network-faults) · [Live changes](#-change-it-while-the-test-runs) · [Timeline](#%EF%B8%8F-timeline) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Metrics](#-metrics)
 
 </div>
 
@@ -114,10 +114,50 @@ Point your app's dependency URL at `http://<chokepoint-host>:8080`.
 | `make run` | Build and run with `CONFIG` (default `config.yaml`) |
 | `make check` | Format check, clippy and tests, the same as CI |
 | `make load` | Run the k6 scenario. Takes `APP_URL`, `MOCK_URL`, `RATE`, `PHASE_S` |
+| `make import SPEC=api.yaml` | Write `config.generated.yaml` from an OpenAPI spec (`OUT=` to choose the file) |
 | `make docker` | Build the Docker image |
 | `make up` / `make down` | Start or stop chokepoint and Prometheus with Docker Compose |
 
 </details>
+
+## 📥 Start from an OpenAPI spec
+
+If the dependency has an OpenAPI 3 document, generate a config from it instead of writing the routes by hand:
+
+```bash
+chokepoint import api.yaml -o config.yaml
+# or with Docker
+docker run --rm -v "$PWD:/w" chokepoint import /w/api.yaml -o /w/config.yaml
+```
+
+`-o` does not overwrite an existing file unless you add `--force`. The result is an ordinary config, a starting point to edit. Templates, variants, limits and faults all work on it. Try it with [`examples/orders-api.yaml`](examples/orders-api.yaml).
+
+**Routes.** There is one route per path and method. `{id}` becomes `:id`, and the path of the first server URL is kept as a prefix (`/v1`). Literal paths come before parameters, so `/orders/latest` is not read as an order id.
+
+**The main response.** The route's response is the lowest documented `2xx`, or `default`. Its body is taken from the spec's `example` or `examples` when there is one. Otherwise it is built from the schema:
+
+| Schema | Becomes |
+|---|---|
+| `format: uuid` · `date-time` · `date` | `{{uuid}}` · `{{now.iso}}` · `{{now.date}}` |
+| `format: email` · `uri` · `hostname` · `ipv4` | plausible generated values |
+| `enum: [A, B]` | `{{random.pick('A', 'B') \| json}}` |
+| `integer` / `number` with `minimum`, `maximum` | `{{random.int(…)}}` / `{{random.float(…)}}` within the range |
+| `boolean` | `{{random.bool}}` |
+| `string` with `minLength`, `maxLength` | `{{random.string(n)}}` of a fitting length |
+| `const`, or a property `example` | that value |
+| a property named like a path parameter | `{{path.<name>}}`: the value from the request |
+| a top-level property **required** in the request body | `{{body.<name> \| json}}`: echoed back |
+| `$ref`, `allOf`, `oneOf`, `anyOf`, arrays, nested objects | followed, merged, or the first option; arrays get 2 items |
+
+**Other responses.** Every other documented status becomes a [variant](#-response-variants) that is sent when the request asks for it:
+
+```bash
+curl -H 'X-Chokepoint-Response: 404' 127.0.0.1:8080/v1/orders/1
+```
+
+This way a test can trigger a specific error on purpose: "what does my app do on a 404 from this service?". To return an error at random instead, replace its `when` with a `weight`.
+
+The generated config is validated before it is written. Recursive schemas stop after a few levels, and literal text from the spec is never read as a template.
 
 ## ⚙️ How it works
 
@@ -515,6 +555,7 @@ Put these next to your app's own metrics on one dashboard. That is where cause a
 
 - Network faults work at the HTTP level. Lower-level faults, such as packet loss or a slow TCP handshake, need a tool like [Toxiproxy](https://github.com/Shopify/toxiproxy) in front of chokepoint.
 - State lives in memory, in one process. Several instances behind a load balancer each have their own capacity and config.
+- `chokepoint import` reads OpenAPI 3.0 and 3.1, not Swagger 2.0, and follows only local `$ref`s (`#/components/...`).
 - The admin API has no authentication. Run chokepoint on a private network only; see [SECURITY.md](SECURITY.md).
 
 ## 🤝 Contributing
