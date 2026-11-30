@@ -71,6 +71,20 @@ Prometheus metrics for outcomes, in-flight and queued requests, latency and queu
 
 </td>
 </tr>
+<tr>
+<td valign="top">
+
+**🧩 Realistic responses**<br>
+Templates that echo the request, generators for ids, numbers and dates, and variants chosen by conditions on the request or by weight.
+
+</td>
+<td valign="top">
+
+**📥 OpenAPI import**<br>
+`chokepoint import api.yaml` turns a spec into a ready config, with schema-based bodies and every documented error on call.
+
+</td>
+</tr>
 </table>
 
 ## 🚀 Quick start
@@ -319,7 +333,7 @@ body: >-
 | `random.uuid` or `uuid` | UUID v4 | `d93a278c-cd01-4786-a0cb-e2000d70de79` |
 | `random.pick(a, b, …)` | One of the given values, as given: strings stay strings, numbers stay numbers | `"gold"` |
 | `seq[(start)]` | A counter shared by the whole process, increasing by 1 per use. Default start is 1 | `1000`, `1001` |
-| `now.ms[(offset)]`, `now.s[(offset)]`, `now.iso[(offset)]` | Current time in Unix milliseconds, Unix seconds or ISO 8601 UTC. `offset` is in seconds and may be negative | `2026-11-30T22:12:00.531Z` |
+| `now.ms[(offset)]`, `now.s[(offset)]`, `now.iso[(offset)]`, `now.date[(offset)]` | Current time in Unix milliseconds, Unix seconds, ISO 8601 UTC or a UTC date. `offset` is in seconds and may be negative | `2026-11-30T22:12:00.531Z`, `2026-11-30` |
 | `rand`, `now_ms` | Older forms of `random.hex(16)` and `now.ms` | |
 
 Numbers and booleans render bare, so put them outside quotes. Strings render escaped, so put them inside quotes or add `| json`. Length is capped at 4096 and `random.pick` at 256 values.
@@ -437,7 +451,7 @@ curl -X POST 127.0.0.1:8080/__admin/reload
 | `PUT /__admin/config` | Replaces the whole config |
 | `POST /__admin/reload` | Reloads the config file |
 | `GET /__admin/config` | Returns the current config |
-| `GET /__admin/stats` | Returns in-flight and queued requests, plus counters |
+| `GET /__admin/stats` | Returns in-flight and queued requests, counters, network faults and the state of each route with its own limits |
 | `GET /__admin/timeline` | Shows the timeline: running, elapsed time, applied steps |
 | `POST /__admin/timeline/start` | Starts the timeline from zero, replacing a running one |
 | `POST /__admin/timeline/stop` | Stops the timeline; the config stays as it is |

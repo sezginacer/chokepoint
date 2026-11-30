@@ -53,7 +53,7 @@ network:
 #            method  path  query
 #   generators: random.int(min, max)  random.float(min, max, decimals)  random.bool(p)
 #               random.string(len, 'alnum|alpha|lower|upper|digits|hex')  random.hex(len)
-#               random.digits(len)  random.pick('a', 'b')  uuid  seq(start)  now.ms  now.s  now.iso(offset_s)
+#               random.digits(len)  random.pick('a', 'b')  uuid  seq(start)  now.ms  now.s  now.iso(offset_s)  now.date
 #   filters: json  default:<value>  upper  lower  raw
 # In JSON responses, strings are escaped for use inside "...". Outside quotes, add | json.
 #

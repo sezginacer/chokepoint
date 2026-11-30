@@ -25,7 +25,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `now.ms`, `now.s` and `now.iso` with an offset.
 - Dockerfile, Docker Compose setup with Prometheus, Makefile and CI.
 - Tests for the capacity model, rate limit, latency, metrics, config validation and the
-  HTTP API (43 in total, about 95% line coverage), and a CI coverage job that fails under 90%.
+  HTTP API (71 in total, about 96% line coverage), and a CI coverage job that fails under 90%.
 
 ### Fixed
 - Response header values were never templated.
