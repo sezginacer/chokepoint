@@ -205,7 +205,40 @@ async fn disconnecting_client_frees_its_slot() {
     until(|| st.in_flight() == 1).await;
     first.abort();
     until(|| st.in_flight() == 0).await;
+    assert_eq!(counter(&st, "client_gone"), 1);
     assert_eq!(get(&st, "/slow").await.status, StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_mode_keeps_the_slot_until_the_work_is_done() {
+    let st = state(&format!("abandoned_requests: finish\n{SLOW_ONE_SLOT}"));
+    let started = Instant::now();
+    let first = spawn_get(&st, "/slow");
+    until(|| st.in_flight() == 1).await;
+    first.abort();
+    until(|| counter(&st, "client_gone") == 1).await;
+    assert_eq!(st.in_flight(), 1, "the client is gone, the worker is still busy");
+    assert_eq!(get(&st, "/slow").await.status, StatusCode::SERVICE_UNAVAILABLE, "so the next request is refused");
+
+    tokio::time::sleep(Duration::from_millis(1000).saturating_sub(started.elapsed()) + Duration::from_millis(1)).await;
+    until(|| st.in_flight() == 0).await;
+    assert_eq!(get(&st, "/slow").await.status, StatusCode::OK, "free again once the work ended");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_gives_up_in_the_queue_leaves_it() {
+    let st = state(
+        "capacity: { max_concurrency: 1, queue_size: 5, queue_timeout_ms: 0 }\nlatency: { dist: fixed, ms: 1000 }\nerrors: { error_rate: 0 }\nroutes: [{ path: /slow }]",
+    );
+    let first = spawn_get(&st, "/slow");
+    until(|| st.in_flight() == 1).await;
+    let waiting = spawn_get(&st, "/slow");
+    until(|| st.queued() == 1).await;
+    waiting.abort();
+    until(|| st.queued() == 0).await;
+    assert_eq!(counter(&st, "client_gone"), 1);
+    assert_eq!(first.await.unwrap().status, StatusCode::OK);
+    assert_eq!(counter(&st, "ok"), 1);
 }
 
 // ---------- latency and faults ----------

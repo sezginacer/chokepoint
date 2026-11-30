@@ -1,7 +1,7 @@
 //! The simulated service: route matching, limits, latency, faults and the response.
 
 use crate::AppState;
-use crate::config::Route;
+use crate::config::{Abandoned, Route};
 use crate::metrics::{Metrics, Outcome};
 use crate::response::CompiledResponse;
 use crate::sim::GateError;
@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -25,9 +25,12 @@ pub async fn handle(
     let arrived = Instant::now();
     let cfg = st.cfg.load_full();
     let m = &st.metrics;
+    // Counts the request's outcome once; a request dropped before that (client gone) is
+    // counted as `client_gone`.
+    let tally = Tally::new(m);
 
     let Some((route, params)) = match_route(&cfg.routes, &method, uri.path()) else {
-        m.count(Outcome::NotFound);
+        tally.count(Outcome::NotFound);
         return error(StatusCode::NOT_FOUND, "no route configured for this path");
     };
 
@@ -35,20 +38,20 @@ pub async fn handle(
     let rs = route.state.clone();
     if let Some(rl) = &route.rate_limit {
         if !rs.bucket.try_take(rl) {
-            m.count(Outcome::RejectedRouteRateLimit);
+            tally.count(Outcome::RejectedRouteRateLimit);
             return rate_limited(rl.status, "route rate limit exceeded");
         }
     }
     if !st.bucket.try_take(&cfg.rate_limit) {
-        m.count(Outcome::RejectedRateLimit);
+        tally.count(Outcome::RejectedRateLimit);
         return rate_limited(cfg.rate_limit.status, "rate limit exceeded");
     }
 
-    let _route_permit = match &route.capacity {
+    let route_permit = match &route.capacity {
         None => None,
         Some(cap) => match rs.gate.acquire(cap, || rs.max_concurrency.load(SeqCst)).await {
             Ok((p, _)) => Some(p),
-            Err(e) => return reject(m, Scope::Route, e, cap.reject_status),
+            Err(e) => return reject(&tally, Scope::Route, e, cap.reject_status),
         },
     };
     // The load balancer picks a pod; the request then waits in that pod's queue.
@@ -62,13 +65,14 @@ pub async fn handle(
         let c = st.cfg.load();
         c.pods.capacity(pod_index, &c.capacity).max_concurrency
     };
-    let (_permit, in_flight) = match pod.gate.acquire(pod_capacity, live_max).await {
+    let (pod_permit, in_flight) = match pod.gate.acquire(pod_capacity, live_max).await {
         Ok(p) => p,
-        Err(e) => return reject(m, Scope::Service, e, pod_capacity.reject_status),
+        Err(e) => return reject(&tally, Scope::Service, e, pod_capacity.reject_status),
     };
     m.queue_wait.observe(arrived.elapsed());
 
     let Some(compiled) = &route.compiled else {
+        tally.forget();
         return error(StatusCode::INTERNAL_SERVER_ERROR, "route was not compiled");
     };
     // Pick the response now: a variant may have its own latency.
@@ -86,20 +90,33 @@ pub async fn handle(
     let delay_ms = sim::sample_ms(latency) + sim::load_extra_ms(&cfg.load_curve, in_flight);
     let roll: f64 = rand::random();
 
-    // A hung request keeps its slot, like a stuck worker in a real service.
-    if roll < errors.hang_rate {
-        m.count(Outcome::HangInjected);
-        tokio::time::sleep(Duration::from_millis(errors.hang_ms)).await;
+    // A hung request keeps its slot for hang_ms instead of the latency, like a stuck worker.
+    let hang = roll < errors.hang_rate;
+    let wait = if hang { Duration::from_millis(errors.hang_ms) } else { Duration::from_secs_f64(delay_ms / 1000.0) };
+    let slots = (route_permit, pod_permit);
+    let _slots = if cfg.abandoned_requests == Abandoned::Finish {
+        // The work runs in its own task that owns the slots: if the client goes away and
+        // this handler is dropped, the task still runs to the end and only then frees them.
+        let work = tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            drop(slots);
+        });
+        let _ = work.await;
+        None
+    } else {
+        tokio::time::sleep(wait).await;
+        Some(slots)
+    };
+    if hang {
+        tally.count(Outcome::HangInjected);
         return error(StatusCode::GATEWAY_TIMEOUT, "injected hang");
     }
 
-    tokio::time::sleep(Duration::from_secs_f64(delay_ms / 1000.0)).await;
-
     let resp = if roll < errors.hang_rate + errors.error_rate {
-        m.count(Outcome::ErrorInjected);
+        tally.count(Outcome::ErrorInjected);
         raw_json(status(errors.error_status), &errors.error_body)
     } else {
-        m.count(Outcome::Ok);
+        tally.count(Outcome::Ok);
         build_response(chosen, &ctx)
     };
     m.latency.observe(arrived.elapsed());
@@ -170,7 +187,7 @@ enum Scope {
 }
 
 /// The response when a request gets no slot, counted under the right outcome.
-fn reject(m: &Metrics, scope: Scope, e: GateError, code: u16) -> Response {
+fn reject(tally: &Tally, scope: Scope, e: GateError, code: u16) -> Response {
     let (outcome, msg) = match (scope, e) {
         (Scope::Route, GateError::QueueFull) => (Outcome::RejectedRouteQueueFull, "route over capacity: queue full"),
         (Scope::Route, GateError::QueueTimeout) => {
@@ -179,8 +196,38 @@ fn reject(m: &Metrics, scope: Scope, e: GateError, code: u16) -> Response {
         (Scope::Service, GateError::QueueFull) => (Outcome::RejectedQueueFull, "over capacity: queue full"),
         (Scope::Service, GateError::QueueTimeout) => (Outcome::RejectedQueueTimeout, "over capacity: queue timeout"),
     };
-    m.count(outcome);
+    tally.count(outcome);
     error(status(code), msg)
+}
+
+/// Counts one outcome per request. If the request is dropped before an outcome was
+/// counted, the client went away: it is counted as `client_gone`.
+struct Tally<'a> {
+    metrics: &'a Metrics,
+    counted: AtomicBool,
+}
+
+impl<'a> Tally<'a> {
+    fn new(metrics: &'a Metrics) -> Self {
+        Self { metrics, counted: AtomicBool::new(false) }
+    }
+
+    fn count(&self, o: Outcome) {
+        if !self.counted.swap(true, SeqCst) {
+            self.metrics.count(o);
+        }
+    }
+
+    /// Ends the request without an outcome.
+    fn forget(&self) {
+        self.counted.store(true, SeqCst);
+    }
+}
+
+impl Drop for Tally<'_> {
+    fn drop(&mut self) {
+        self.count(Outcome::ClientGone);
+    }
 }
 
 /// `{"error": msg}` with this status. Every error chokepoint itself writes goes through here.

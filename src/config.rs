@@ -25,6 +25,8 @@ pub struct Config {
     pub network: Network,
     /// The service as several pods behind a load balancer; `capacity` then applies per pod.
     pub pods: Pods,
+    /// What a worker does when its client disconnects: stop at once, or finish the work.
+    pub abandoned_requests: Abandoned,
     pub routes: Vec<Route>,
     /// Config changes applied at set times after the timeline starts.
     pub timeline: Timeline,
@@ -41,6 +43,7 @@ impl Default for Config {
             errors: Errors::default(),
             network: Network::default(),
             pods: Pods::default(),
+            abandoned_requests: Abandoned::Cancel,
             routes: vec![],
             timeline: Timeline::default(),
         }
@@ -139,6 +142,18 @@ impl Default for Errors {
             hang_ms: 60_000,
         }
     }
+}
+
+/// What happens to a request whose client disconnects before the response.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Abandoned {
+    /// The slot is freed at once.
+    #[default]
+    Cancel,
+    /// The simulated work runs to the end and keeps its slot, as in most real servers.
+    /// Timeouts and retries then cost capacity, which is what makes retry storms hurt.
+    Finish,
 }
 
 /// The service as `count` pods behind a load balancer. Each pod has its own slots and
@@ -638,6 +653,9 @@ mod tests {
     fn pods() {
         let c = from_yaml("routes: [{ path: /a }]").unwrap();
         assert_eq!((c.pods.count, c.pods.balancer), (1, Balancer::RoundRobin), "one pod by default");
+        assert_eq!(c.abandoned_requests, Abandoned::Cancel, "cancel by default");
+        assert_eq!(from_yaml("abandoned_requests: finish").unwrap().abandoned_requests, Abandoned::Finish);
+        assert!(err("abandoned_requests: later").contains("unknown variant"));
         let c = from_yaml("pods: { count: 3, balancer: least_connections, overrides: [{ pod: 2, capacity: { max_concurrency: 1 } }] }").unwrap();
         assert_eq!(c.pods.capacity(2, &c.capacity).max_concurrency, 1);
         assert_eq!(c.pods.capacity(0, &c.capacity).max_concurrency, 100);

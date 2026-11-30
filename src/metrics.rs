@@ -23,11 +23,13 @@ pub enum Outcome {
     RejectedRouteQueueTimeout,
     RejectedRouteRateLimit,
     NotFound,
+    /// The client disconnected before a response was sent.
+    ClientGone,
 }
 
 impl Outcome {
     /// In declaration order, which is also the storage index.
-    pub const ALL: [Outcome; 10] = [
+    pub const ALL: [Outcome; 11] = [
         Outcome::Ok,
         Outcome::ErrorInjected,
         Outcome::HangInjected,
@@ -38,6 +40,7 @@ impl Outcome {
         Outcome::RejectedRouteQueueTimeout,
         Outcome::RejectedRouteRateLimit,
         Outcome::NotFound,
+        Outcome::ClientGone,
     ];
 
     pub fn name(self) -> &'static str {
@@ -52,6 +55,7 @@ impl Outcome {
             Outcome::RejectedRouteQueueTimeout => "rejected_route_queue_timeout",
             Outcome::RejectedRouteRateLimit => "rejected_route_rate_limit",
             Outcome::NotFound => "not_found",
+            Outcome::ClientGone => "client_gone",
         }
     }
 }
