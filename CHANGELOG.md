@@ -18,6 +18,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - `chokepoint import spec.yaml`: generates a config from an OpenAPI 3 spec, with
   templates built from schemas, request echoing, and documented error responses as
   variants triggered by `X-Chokepoint-Response`. `make import`, `now.date` generator.
+- `chokepoint import` reads Swagger 2.0 too, giving the same config as the equivalent
+  OpenAPI 3 document; response `headers` become route headers; `exclusiveMinimum` and
+  `exclusiveMaximum` in both forms, `multipleOf`, `maxItems`, `additionalProperties`,
+  `int32`, `ipv6`, `binary` and `password` are handled.
+
+### Fixed (import)
+- A string schema with `maxLength: 0` crashed the importer.
 - Per-route `capacity` and `rate_limit`, checked before the service-wide limits, with
   separate rejection counters, per-route gauges and state that survives config changes.
 - Template generators with arguments: `random.int`, `random.float`, `random.bool`,

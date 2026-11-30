@@ -1,0 +1,104 @@
+# The same API as orders-api.yaml, written as Swagger 2.0 (OpenAPI 2).
+# `chokepoint import` produces the same config from both.
+swagger: '2.0'
+info:
+  title: Orders API
+  version: 1.4.0
+host: api.example.com
+basePath: /v1
+schemes: [https]
+produces: [application/json]
+consumes: [application/json]
+paths:
+  /orders:
+    post:
+      summary: Create an order
+      parameters:
+        - $ref: '#/parameters/NewOrder'
+      responses:
+        '201':
+          description: Created
+          schema: { $ref: '#/definitions/Order' }
+        '400':
+          description: Invalid order
+          schema: { $ref: '#/definitions/Error' }
+        '429':
+          description: Too many requests
+  /orders/{orderId}:
+    parameters:
+      - { name: orderId, in: path, required: true, type: string }
+    get:
+      summary: Get an order
+      responses:
+        '200':
+          description: The order
+          schema: { $ref: '#/definitions/Order' }
+        '404':
+          $ref: '#/responses/NotFound'
+    delete:
+      responses:
+        '204': { description: Deleted }
+  /orders/latest:
+    get:
+      responses:
+        '200':
+          description: The most recent order
+          schema: { $ref: '#/definitions/Order' }
+  /health:
+    get:
+      produces: [text/plain]
+      responses:
+        '200':
+          description: Up
+          examples:
+            text/plain: OK
+parameters:
+  NewOrder:
+    name: order
+    in: body
+    required: true
+    schema:
+      type: object
+      required: [customerId, items]
+      properties:
+        customerId: { type: string }
+        items:
+          type: array
+          items: { $ref: '#/definitions/OrderItem' }
+responses:
+  NotFound:
+    description: Not found
+    examples:
+      application/json: { code: NOT_FOUND, message: "Order not found" }
+definitions:
+  Order:
+    allOf:
+      - $ref: '#/definitions/OrderBase'
+      - type: object
+        properties:
+          status: { type: string, enum: [PENDING, PAID, SHIPPED] }
+          createdAt: { type: string, format: date-time }
+          deliveryDate: { type: string, format: date }
+  OrderBase:
+    type: object
+    properties:
+      orderId: { type: string }
+      id: { type: string, format: uuid }
+      customerId: { type: string }
+      total: { type: number, minimum: 1, maximum: 5000 }
+      quantity: { type: integer, minimum: 1, maximum: 10 }
+      express: { type: boolean }
+      contact: { type: string, format: email }
+      items:
+        type: array
+        items: { $ref: '#/definitions/OrderItem' }
+  OrderItem:
+    type: object
+    properties:
+      sku: { type: string, minLength: 8, maxLength: 8 }
+      price: { type: number }
+  Error:
+    type: object
+    properties:
+      code: { type: string, example: INVALID }
+      message: { type: string }

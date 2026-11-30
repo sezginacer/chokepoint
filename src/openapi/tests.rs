@@ -5,6 +5,7 @@ use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
 
 const SAMPLE: &str = include_str!("../../examples/orders-api.yaml");
+const SAMPLE_V2: &str = include_str!("../../examples/orders-api-swagger2.yaml");
 
 fn load(yaml: &str) -> Config {
     serde_yaml::from_str::<Config>(yaml).unwrap().validate().unwrap()
@@ -56,7 +57,16 @@ fn sample_spec_becomes_a_valid_config() {
 
 #[tokio::test(start_paused = true)]
 async fn generated_routes_serve_valid_responses() {
-    let cfg = load(&import(SAMPLE, "x").unwrap());
+    check_served(SAMPLE).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn generated_routes_serve_valid_responses_from_swagger2() {
+    check_served(SAMPLE_V2).await;
+}
+
+async fn check_served(spec: &str) {
+    let cfg = load(&import(spec, "x").unwrap());
 
     for _ in 0..20 {
         let (status, body) = send(&cfg, "GET", "/v1/orders/A-17", &[], "").await;
@@ -151,7 +161,8 @@ fn schema_shapes() {
     assert_eq!(body("{ type: string, minLength: 4 }"), "\"{{random.string(4)}}\"");
     assert_eq!(body("{ enum: [\"it's\", 2, true] }"), "{{random.pick(\"it's\", 2, true) | json}}");
     assert_eq!(body("{ enum: [{ a: 1 }] }"), "{\"a\":1}", "values that cannot be picked: the first one");
-    assert_eq!(body("{ items: { type: boolean }, minItems: 9 }").matches("random.bool").count(), 3, "capped");
+    assert_eq!(body("{ items: { type: boolean }, minItems: 9 }").matches("random.bool").count(), 9, "minItems kept");
+    assert_eq!(body("{ items: { type: boolean }, minItems: 50 }").matches("random.bool").count(), 10, "capped");
     assert!(body("{ properties: { x: { type: string, format: ipv4 } } }").contains("10.{{random.int(0, 255)}}"));
     for format in ["uri", "hostname", "byte"] {
         assert!(body(&format!("{{ type: string, format: {format} }}")).contains("{{random."), "{format}");
@@ -195,8 +206,10 @@ fn literals_cannot_inject_templates() {
 #[test]
 fn rejects_what_it_cannot_read() {
     for (text, expected) in [
-        ("swagger: '2.0'", "Swagger 2.0 is not supported"),
-        ("info: {}", "not an OpenAPI 3 document"),
+        ("swagger: '2.0'", "no operations"),
+        ("swagger: '1.2'\npaths: {}", "Swagger 1.2 is not supported"),
+        ("openapi: 2.0.0\npaths: {}", "OpenAPI 2.0.0 is not supported"),
+        ("info: {}", "not an OpenAPI document"),
         ("openapi: 3.0.0", "no 'paths'"),
         ("openapi: 3.0.0\npaths: { /a: { summary: x } }", "no operations"),
         ("[not, a, spec", "cannot parse the spec"),
@@ -211,4 +224,439 @@ fn json_pointer_escapes() {
     let s: Value = serde_yaml::from_str("components: { schemas: { 'a/b~c': { type: boolean } } }").unwrap();
     let g = Generator { spec: &s };
     assert_eq!(g.resolve(&json!({ "$ref": "#/components/schemas/a~1b~0c" }))["type"], "boolean");
+}
+
+// ---------- Swagger 2.0 ----------
+
+fn v2(body: &str) -> Value {
+    let doc = format!("swagger: '2.0'\ninfo: {{ title: T, version: '1' }}\n{body}");
+    let cfg = to_config(&serde_yaml::from_str(&doc).unwrap()).unwrap();
+    // Every generated config must load.
+    load(&serde_yaml::to_string(&cfg).unwrap());
+    cfg
+}
+
+#[test]
+fn swagger2_and_openapi3_samples_give_the_same_config() {
+    let v3 = to_config(&serde_yaml::from_str(SAMPLE).unwrap()).unwrap();
+    let v2 = to_config(&serde_yaml::from_str(SAMPLE_V2).unwrap()).unwrap();
+    assert_eq!(v3, v2);
+    let header = import(SAMPLE_V2, "orders-api-swagger2.yaml").unwrap();
+    assert!(header.lines().nth(1).unwrap().ends_with("(Swagger 2.0)"), "{header}");
+}
+
+#[test]
+fn swagger2_server_url() {
+    let first_path = |body: &str| {
+        v2(&format!("{body}\npaths: {{ /a: {{ get: {{ responses: {{ '200': {{ description: d }} }} }} }} }}"))["routes"]
+            [0]["path"]
+            .clone()
+    };
+    assert_eq!(first_path("host: x.io\nbasePath: /api/v2\nschemes: [http]"), "/api/v2/a");
+    assert_eq!(first_path("host: x.io\nbasePath: /api"), "/api/a", "no schemes: https assumed");
+    assert_eq!(first_path("basePath: /base"), "/base/a", "basePath without host");
+    assert_eq!(first_path("host: x.io"), "/a");
+    assert_eq!(first_path("host: x.io\nbasePath: /"), "/a");
+    assert_eq!(first_path(""), "/a");
+}
+
+#[test]
+fn swagger2_media_types() {
+    let cfg = v2(r#"
+produces: [application/xml, application/json]
+paths:
+  /root: { get: { responses: { '200': { description: d, schema: { type: boolean } } } } }
+  /op:
+    get:
+      produces: [text/csv]
+      responses: { '200': { description: d, schema: { type: string } } }
+  /ex:
+    get:
+      responses:
+        '200':
+          description: d
+          schema: { type: integer }
+          examples: { application/vnd.api+json: { picked: true } }
+"#);
+    let route = |p: &str| cfg["routes"].as_array().unwrap().iter().find(|r| r["path"] == p).unwrap().clone();
+    assert_eq!(route("/root")["content_type"], "application/json", "JSON preferred among root produces");
+    assert_eq!(route("/root")["body"], "{{random.bool}}");
+    assert_eq!(route("/op")["content_type"], "text/csv", "operation produces wins");
+    assert_eq!(route("/op")["body"], "{{random.string(16)}}");
+    assert_eq!(route("/ex")["content_type"], "application/vnd.api+json", "the type with an example is used");
+    assert_eq!(json(route("/ex")["body"].as_str().unwrap())["picked"], true);
+
+    let no_produces = v2(
+        "paths: { /a: { get: { responses: { '200': { description: d, schema: { type: integer, minimum: 2, maximum: 2 } } } } } }",
+    );
+    assert_eq!(no_produces["routes"][0]["content_type"], "application/json", "default media type");
+    assert_eq!(no_produces["routes"][0]["body"], "{{random.int(2, 2)}}");
+}
+
+#[test]
+fn swagger2_references() {
+    let cfg = v2(r#"
+paths:
+  /a:
+    post:
+      parameters: [{ $ref: '#/parameters/Body' }]
+      responses:
+        '201': { description: d, schema: { type: array, items: { $ref: '#/definitions/Deep' } } }
+        '409': { $ref: '#/responses/Conflict' }
+        '410': { $ref: '#/responses/Gone' }
+parameters:
+  Body: { name: b, in: body, schema: { $ref: '#/definitions/Req' } }
+responses:
+  Conflict: { description: c, schema: { $ref: '#/definitions/Err' } }
+  Gone: { description: g }
+definitions:
+  Req: { type: object, required: [ref], properties: { ref: { type: string } } }
+  Deep: { allOf: [{ $ref: '#/definitions/Inner' }] }
+  Inner: { type: object, properties: { n: { type: integer, minimum: 4, maximum: 4 } } }
+  Err: { type: object, properties: { code: { type: string, example: CONFLICT } } }
+"#);
+    let r = &cfg["routes"][0];
+    let body = r["body"].as_str().unwrap();
+    assert!(body.contains("{{random.int(4, 4)}}"), "refs inside arrays and allOf are followed: {body}");
+    let variants = r["responses"].as_array().unwrap();
+    assert_eq!(variants[0]["status"], 409);
+    assert!(variants[0]["body"].as_str().unwrap().contains("\"CONFLICT\""), "shared response with a schema");
+    assert_eq!(
+        (variants[1]["status"].as_u64(), variants[1]["body"].as_str()),
+        (Some(410), Some("")),
+        "shared response without one"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn swagger2_request_bodies_are_echoed() {
+    let cfg = v2(r#"
+paths:
+  /json:
+    post:
+      parameters: [{ $ref: '#/parameters/Body' }]
+      responses: { '200': { description: d, schema: { $ref: '#/definitions/Echo' } } }
+  /form:
+    post:
+      consumes: [application/x-www-form-urlencoded]
+      parameters:
+        - { name: ref, in: formData, type: string, required: true }
+        - { name: note, in: formData, type: string }
+      responses: { '200': { description: d, schema: { $ref: '#/definitions/Echo' } } }
+parameters:
+  Body: { name: b, in: body, required: true, schema: { type: object, required: [ref], properties: { ref: { type: string } } } }
+definitions:
+  Echo: { type: object, properties: { ref: { type: string }, note: { type: string } } }
+"#);
+    let cfg = load(&serde_yaml::to_string(&cfg).unwrap());
+    let (_, body) = send(&cfg, "POST", "/json", &[], r#"{"ref":"j-1","note":"x"}"#).await;
+    let o = json(&body);
+    assert_eq!(o["ref"], "j-1", "required body field echoed");
+    assert_ne!(o["note"], "x", "optional field generated, not echoed");
+
+    let form = [("content-type", "application/x-www-form-urlencoded")];
+    let (_, body) = send(&cfg, "POST", "/form", &form, "ref=f-2&note=y").await;
+    assert_eq!(json(&body)["ref"], "f-2", "required formData field echoed");
+}
+
+#[test]
+fn swagger2_shapes_that_are_not_bodies() {
+    let cfg = v2(r#"
+paths:
+  /files/{name}:
+    parameters: [{ name: name, in: path, type: string, required: true }]
+    x-extension: ignored
+    get:
+      parameters: [{ name: q, in: query, type: string }, { name: h, in: header, type: string }]
+      responses:
+        '200': { description: d, schema: { type: file } }
+        default: { description: e }
+"#);
+    let r = &cfg["routes"][0];
+    assert_eq!(r["path"], "/files/:name");
+    assert_eq!(r["body"], "\"{{random.string(10)}}\"", "type: file read as a string");
+    assert!(r.get("responses").is_none(), "default is not a status code");
+    assert_eq!(cfg["routes"].as_array().unwrap().len(), 1, "x- keys are not operations");
+}
+
+#[test]
+fn swagger2_malformed_input_never_panics() {
+    for doc in [
+        "swagger: '2.0'\npaths: []",
+        "swagger: '2.0'\npaths: { /a: 5 }",
+        "swagger: '2.0'\npaths: { /a: { get: 5 } }",
+        "swagger: '2.0'\npaths: { /a: { get: { responses: 5 } } }",
+        "swagger: '2.0'\npaths: { /a: { get: { responses: { '200': 5 } } } }",
+        "swagger: '2.0'\npaths: { /a: { get: { parameters: 5, responses: {} } } }",
+        "swagger: '2.0'\npaths: { /a: { get: { parameters: [5, { in: body }], responses: {} } } }",
+        "swagger: '2.0'\npaths: { /a: { get: { parameters: [{ in: formData }], responses: {} } } }",
+        "swagger: '2.0'\nproduces: json\nconsumes: 7\npaths: { /a: { post: { responses: { '200': { schema: {} } } } } }",
+        "swagger: '2.0'\nparameters: { P: 1 }\npaths: { /a: { get: { parameters: [{ $ref: '#/parameters/missing' }], responses: {} } } }",
+        "swagger: '2.0'\nresponses: 3\ndefinitions: []\npaths: { /a: { get: { responses: { '200': { $ref: '#/responses/X' } } } } }",
+        "swagger: '2.0'\nhost: 5\nbasePath: []\nschemes: 1\npaths: { /a: { get: {} } }",
+    ] {
+        // Either a config that loads, or a clear error: never a crash.
+        if let Ok(yaml) = import(doc, "x") {
+            load(&yaml);
+        }
+    }
+}
+
+/// Every type, format and constraint of the Swagger 2.0 Schema Object that shapes a value.
+const V2_TYPES: &str = r#"
+swagger: '2.0'
+info: { title: Types, version: '1' }
+paths:
+  /all:
+    get:
+      responses:
+        '200':
+          description: d
+          schema: { $ref: '#/definitions/All' }
+          headers:
+            X-Int: { type: integer, minimum: 1, maximum: 3 }
+            X-Num: { type: number, minimum: 0, maximum: 1 }
+            X-Bool: { type: boolean }
+            X-Enum: { type: string, enum: [red, green] }
+            X-Date: { type: string, format: date-time }
+            X-Uuid: { type: string, format: uuid }
+            X-List: { type: array, items: { type: integer, minimum: 7, maximum: 7 } }
+            X-Example: { type: string, example: fixed }
+            Content-Type: { type: string }
+definitions:
+  Item: { type: object, properties: { id: { type: integer, minimum: 1, maximum: 1 } } }
+  Alias: { $ref: '#/definitions/Item' }
+  Base: { type: object, discriminator: kind, required: [kind], properties: { kind: { type: string, enum: [dog] } } }
+  All:
+    type: object
+    title: ignored
+    description: ignored
+    xml: { name: all }
+    externalDocs: { url: 'https://example.com' }
+    properties:
+      i32: { type: integer, format: int32 }
+      i64: { type: integer, format: int64 }
+      i_range: { type: integer, minimum: 10, maximum: 20 }
+      i_excl: { type: integer, minimum: 0, maximum: 5, exclusiveMinimum: true, exclusiveMaximum: true }
+      i_min_only: { type: integer, minimum: 5000 }
+      i_max_only: { type: integer, maximum: -5 }
+      i_mult: { type: integer, minimum: 1, maximum: 100, multipleOf: 25 }
+      f_float: { type: number, format: float }
+      f_double: { type: number, format: double, minimum: 0.5, maximum: 0.75 }
+      f_excl: { type: number, minimum: 1, maximum: 2, exclusiveMinimum: true, exclusiveMaximum: true }
+      f_mult: { type: number, minimum: 0, maximum: 2, multipleOf: 0.5 }
+      s_plain: { type: string }
+      s_len: { type: string, minLength: 3, maxLength: 5 }
+      s_min: { type: string, minLength: 20 }
+      s_max: { type: string, maxLength: 2 }
+      s_empty: { type: string, maxLength: 0 }
+      s_byte: { type: string, format: byte }
+      s_binary: { type: string, format: binary }
+      s_password: { type: string, format: password }
+      s_date: { type: string, format: date }
+      s_datetime: { type: string, format: date-time }
+      s_email: { type: string, format: email }
+      s_uuid: { type: string, format: uuid }
+      s_uri: { type: string, format: uri }
+      s_hostname: { type: string, format: hostname }
+      s_ipv4: { type: string, format: ipv4 }
+      s_ipv6: { type: string, format: ipv6 }
+      s_unknown_format: { type: string, format: custom-thing }
+      s_pattern: { type: string, pattern: '^[A-Z]{3}$' }
+      s_enum: { type: string, enum: [a, "it's", 'say "hi"'] }
+      n_enum: { type: number, enum: [1, 2.5] }
+      b: { type: boolean }
+      b_enum: { type: boolean, enum: [true] }
+      arr_default: { type: array, items: { type: integer } }
+      arr_min: { type: array, minItems: 4, items: { type: boolean } }
+      arr_max0: { type: array, maxItems: 0, items: { type: string } }
+      arr_max1: { type: array, maxItems: 1, items: { type: string } }
+      arr_unique: { type: array, uniqueItems: true, items: { type: integer } }
+      arr_refs: { type: array, items: { $ref: '#/definitions/Item' } }
+      arr_nested: { type: array, minItems: 1, maxItems: 1, items: { type: array, minItems: 1, maxItems: 1, items: { type: integer, minimum: 3, maximum: 3 } } }
+      map_typed: { type: object, additionalProperties: { type: integer, minimum: 2, maximum: 2 } }
+      map_any: { type: object, additionalProperties: true }
+      obj_empty: { type: object }
+      obj_nested: { type: object, properties: { inner: { type: object, properties: { deep: { type: boolean } } } } }
+      with_example: { type: string, example: EX }
+      with_default: { type: integer, default: 7, minimum: 7, maximum: 7 }
+      read_only: { type: string, readOnly: true }
+      poly: { allOf: [{ $ref: '#/definitions/Base' }, { type: object, properties: { barks: { type: boolean } } }] }
+      file: { type: file }
+      untyped_object: { properties: { a: { type: integer, minimum: 1, maximum: 1 } } }
+      untyped_array: { items: { type: boolean } }
+      untyped: {}
+      ref_chain: { $ref: '#/definitions/Alias' }
+      vendor: { type: string, x-foo: bar }
+"#;
+
+#[tokio::test(start_paused = true)]
+async fn swagger2_every_type_and_constraint() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let cfg = load(&import(V2_TYPES, "types.yaml").unwrap());
+    let int = |v: &Value| v.as_i64().unwrap_or_else(|| panic!("not an integer: {v}"));
+    let num = |v: &Value| v.as_f64().unwrap_or_else(|| panic!("not a number: {v}"));
+    let st = |v: &Value| v.as_str().unwrap_or_else(|| panic!("not a string: {v}")).to_string();
+    let is_date = |s: &str| {
+        s.len() == 10
+            && s.as_bytes()[4] == b'-'
+            && s.as_bytes()[7] == b'-'
+            && s.replace('-', "").chars().all(|c| c.is_ascii_digit())
+    };
+
+    for _ in 0..50 {
+        let st_ = new_state(cfg.clone(), None);
+        let resp = app(st_).oneshot(Request::get("/all").body(Body::empty()).unwrap()).await.unwrap();
+        let h = resp.headers().clone();
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let o = json(std::str::from_utf8(&body).unwrap());
+
+        // integers
+        let i32v = int(&o["i32"]);
+        assert!(i32v >= i32::MIN as i64 && i32v <= i32::MAX as i64);
+        int(&o["i64"]);
+        assert!((10..=20).contains(&int(&o["i_range"])));
+        assert!((1..=4).contains(&int(&o["i_excl"])), "exclusive bounds as flags: {}", o["i_excl"]);
+        assert!(int(&o["i_min_only"]) >= 5000);
+        assert!(int(&o["i_max_only"]) <= -5);
+        assert!([25, 50, 75, 100].contains(&int(&o["i_mult"])));
+        // numbers
+        num(&o["f_float"]);
+        assert!((0.5..=0.75).contains(&num(&o["f_double"])));
+        let fe = num(&o["f_excl"]);
+        assert!(fe > 1.0 && fe < 2.0, "{fe}");
+        assert!([0.0, 0.5, 1.0, 1.5, 2.0].contains(&num(&o["f_mult"])));
+        // strings
+        assert_eq!(st(&o["s_plain"]).len(), 10);
+        assert!((3..=5).contains(&st(&o["s_len"]).len()));
+        assert!(st(&o["s_min"]).len() >= 20);
+        assert!((1..=2).contains(&st(&o["s_max"]).len()));
+        assert_eq!(st(&o["s_empty"]), "");
+        let b64 = st(&o["s_byte"]);
+        assert!(b64.len() % 4 == 0 && b64.chars().all(|c| c.is_ascii_alphanumeric()), "base64: {b64}");
+        st(&o["s_binary"]);
+        st(&o["s_password"]);
+        assert!(is_date(&st(&o["s_date"])));
+        let dt = st(&o["s_datetime"]);
+        assert!(is_date(&dt[..10]) && &dt[10..11] == "T" && dt.ends_with('Z'), "{dt}");
+        assert!(st(&o["s_email"]).contains('@'));
+        assert_eq!(st(&o["s_uuid"]).len(), 36);
+        assert!(st(&o["s_uri"]).starts_with("https://"));
+        assert!(st(&o["s_hostname"]).ends_with(".example.com"));
+        st(&o["s_ipv4"]).parse::<Ipv4Addr>().unwrap();
+        st(&o["s_ipv6"]).parse::<Ipv6Addr>().unwrap();
+        st(&o["s_unknown_format"]);
+        st(&o["s_pattern"]); // patterns are not generated, only the type is kept
+        assert!(["a", "it's", "say \"hi\""].contains(&st(&o["s_enum"]).as_str()));
+        assert!([1.0, 2.5].contains(&num(&o["n_enum"])));
+        // booleans
+        assert!(o["b"].is_boolean());
+        assert_eq!(o["b_enum"], true);
+        // arrays
+        assert_eq!(o["arr_default"].as_array().unwrap().len(), 2);
+        assert_eq!(o["arr_min"].as_array().unwrap().len(), 4);
+        assert_eq!(o["arr_max0"], json!([]));
+        assert_eq!(o["arr_max1"].as_array().unwrap().len(), 1);
+        assert_eq!(o["arr_unique"].as_array().unwrap().len(), 2);
+        assert_eq!(o["arr_refs"][0]["id"], 1);
+        assert_eq!(o["arr_nested"], json!([[3]]));
+        // objects
+        assert_eq!(o["map_typed"], json!({ "key1": 2, "key2": 2 }));
+        assert!(o["map_any"]["key1"].is_string());
+        assert_eq!(o["obj_empty"], json!({}));
+        assert!(o["obj_nested"]["inner"]["deep"].is_boolean());
+        assert_eq!(o["with_example"], "EX");
+        assert_eq!(o["with_default"], 7);
+        st(&o["read_only"]);
+        assert_eq!(o["poly"]["kind"], "dog");
+        assert!(o["poly"]["barks"].is_boolean());
+        st(&o["file"]);
+        assert_eq!(o["untyped_object"], json!({ "a": 1 }));
+        assert_eq!(o["untyped_array"].as_array().unwrap().len(), 2);
+        st(&o["untyped"]);
+        assert_eq!(o["ref_chain"]["id"], 1);
+        st(&o["vendor"]);
+        assert!(o.get("title").is_none() && o.get("xml").is_none(), "annotations are not fields");
+
+        // headers
+        let hv = |n: &str| h.get(n).unwrap_or_else(|| panic!("missing header {n}")).to_str().unwrap().to_string();
+        assert!((1..=3).contains(&hv("x-int").parse::<i64>().unwrap()));
+        assert!((0.0..=1.0).contains(&hv("x-num").parse::<f64>().unwrap()));
+        assert!(["true", "false"].contains(&hv("x-bool").as_str()));
+        assert!(["red", "green"].contains(&hv("x-enum").as_str()), "no JSON quotes in headers");
+        assert!(hv("x-date").ends_with('Z'));
+        assert_eq!(hv("x-uuid").len(), 36);
+        assert_eq!(hv("x-list"), "7,7");
+        assert_eq!(hv("x-example"), "fixed");
+        assert_eq!(hv("content-type"), "application/json", "documented Content-Type does not override");
+    }
+}
+
+#[test]
+fn openapi3_headers_and_exclusive_bounds_too() {
+    // The same handling applies to OpenAPI 3: 3.0 uses flag bounds, 3.1 numeric ones.
+    let cfg = to_config(
+        &serde_yaml::from_str(
+            r#"
+openapi: 3.0.3
+info: { title: T, version: '1' }
+paths:
+  /a:
+    get:
+      responses:
+        '200':
+          description: d
+          headers:
+            X-Rate-Limit-Remaining: { schema: { type: integer, minimum: 0, maximum: 10, exclusiveMinimum: true } }
+            Bad Name: { schema: { type: string } }
+            X-Object: { schema: { type: object } }
+          content:
+            application/json:
+              schema: { type: integer, minimum: 0, maximum: 3, exclusiveMaximum: true }
+        '429':
+          description: slow down
+          headers:
+            Retry-After: { schema: { type: integer, minimum: 30, maximum: 30 } }
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let r = &cfg["routes"][0];
+    assert_eq!(r["body"], "{{random.int(0, 2)}}");
+    assert_eq!(
+        r["headers"],
+        json!({ "X-Rate-Limit-Remaining": "{{random.int(1, 10)}}" }),
+        "invalid and object headers skipped"
+    );
+    assert_eq!(
+        r["responses"][0]["headers"],
+        json!({ "Retry-After": "{{random.int(30, 30)}}" }),
+        "error responses keep their headers"
+    );
+}
+
+#[test]
+fn number_helpers() {
+    let s = |y: &str| -> Value { serde_yaml::from_str(y).unwrap() };
+    assert_eq!(integer(&s("{ minimum: 5, maximum: 1 }")), "{{random.int(5, 5)}}", "inverted bounds collapse");
+    assert_eq!(
+        integer(&s("{ format: int32, minimum: -9999999999 }")),
+        format!("{{{{random.int({}, 1000)}}}}", i32::MIN)
+    );
+    assert_eq!(integer(&s("{ minimum: 1, maximum: 3, multipleOf: 10 }")), "10", "no multiple in range: the nearest");
+    assert_eq!(
+        integer(&s("{ multipleOf: 0.5 }")),
+        "{{random.int(1, 1000)}}",
+        "fractional multipleOf on integers ignored"
+    );
+    assert_eq!(
+        number(&s("{ minimum: 0.001, maximum: 0.009 }")),
+        "{{random.float(0.01, 0.01, 2)}}",
+        "two decimals, inside bounds"
+    );
+    assert_eq!(array_len(&s("{ minItems: 3, maxItems: 2 }")), 2, "maxItems wins");
+    assert_eq!(pick(&[json!("a{{b}}")], false), "a{ {b}}", "template braces in enum values are neutralised");
+    assert_eq!(pick(&[json!({ "o": 1 })], true), "{\"o\":1}");
+    assert_eq!(pick(&[json!("x")], false), "{{random.pick('x')}}");
 }

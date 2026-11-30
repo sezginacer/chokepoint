@@ -136,7 +136,7 @@ Point your app's dependency URL at `http://<chokepoint-host>:8080`.
 
 ## 📥 Start from an OpenAPI spec
 
-If the dependency has an OpenAPI 3 document, generate a config from it instead of writing the routes by hand:
+If the dependency has an OpenAPI 3 (3.0, 3.1) or Swagger 2.0 document, generate a config from it instead of writing the routes by hand:
 
 ```bash
 chokepoint import api.yaml -o config.yaml
@@ -144,7 +144,9 @@ chokepoint import api.yaml -o config.yaml
 docker run --rm -v "$PWD:/w" chokepoint import /w/api.yaml -o /w/config.yaml
 ```
 
-`-o` does not overwrite an existing file unless you add `--force`. The result is an ordinary config, a starting point to edit. Templates, variants, limits and faults all work on it. Try it with [`examples/orders-api.yaml`](examples/orders-api.yaml).
+`-o` does not overwrite an existing file unless you add `--force`. The result is an ordinary config, a starting point to edit. Templates, variants, limits and faults all work on it. Try it with [`examples/orders-api.yaml`](examples/orders-api.yaml), or its Swagger 2.0 twin [`examples/orders-api-swagger2.yaml`](examples/orders-api-swagger2.yaml), which gives the same config.
+
+**Swagger 2.0** is read by rewriting it as OpenAPI 3 first: `host`, `basePath` and `schemes` become the server, `definitions`, shared `parameters` and shared `responses` are followed, `produces` and `consumes` pick the media types, `examples` keyed by media type are used, `in: body` and `in: formData` parameters become the request body, and response `headers` keep their types.
 
 **Routes.** There is one route per path and method. `{id}` becomes `:id`, and the path of the first server URL is kept as a prefix (`/v1`). Literal paths come before parameters, so `/orders/latest` is not read as an order id.
 
@@ -155,13 +157,19 @@ docker run --rm -v "$PWD:/w" chokepoint import /w/api.yaml -o /w/config.yaml
 | `format: uuid` · `date-time` · `date` | `{{uuid}}` · `{{now.iso}}` · `{{now.date}}` |
 | `format: email` · `uri` · `hostname` · `ipv4` | plausible generated values |
 | `enum: [A, B]` | `{{random.pick('A', 'B') \| json}}` |
-| `integer` / `number` with `minimum`, `maximum` | `{{random.int(…)}}` / `{{random.float(…)}}` within the range |
+| `integer` / `number` with `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` | `{{random.int(…)}}` / `{{random.float(…)}}` within the range. Both the flag form (2.0, 3.0) and the number form (3.1) of the exclusive bounds work |
+| `multipleOf` | one of the multiples in range |
+| `format: int32` | kept within 32 bits |
 | `boolean` | `{{random.bool}}` |
-| `string` with `minLength`, `maxLength` | `{{random.string(n)}}` of a fitting length |
+| `string` with `minLength`, `maxLength` | `{{random.string(n)}}` of a fitting length, or `""` for `maxLength: 0` |
+| `format: byte` · `binary` · `password` · `ipv6` | base64 text · random text · random text · an IPv6 address |
 | `const`, or a property `example` | that value |
 | a property named like a path parameter | `{{path.<name>}}`: the value from the request |
 | a top-level property **required** in the request body | `{{body.<name> \| json}}`: echoed back |
-| `$ref`, `allOf`, `oneOf`, `anyOf`, arrays, nested objects | followed, merged, or the first option; arrays get 2 items |
+| `$ref`, `allOf`, `oneOf`, `anyOf`, arrays, nested objects | followed, merged, or the first option |
+| arrays with `minItems`, `maxItems` | 2 items by default, within the limits, at most 10 |
+| `additionalProperties` (maps) | an object with `key1` and `key2` of that value type |
+| response `headers` | route headers of the right type, for the main response and each variant |
 
 **Other responses.** Every other documented status becomes a [variant](#-response-variants) that is sent when the request asks for it:
 
@@ -573,7 +581,7 @@ Put these next to your app's own metrics on one dashboard. That is where cause a
 
 - Network faults work at the HTTP level. Lower-level faults, such as packet loss or a slow TCP handshake, need a tool like [Toxiproxy](https://github.com/Shopify/toxiproxy) in front of chokepoint.
 - State lives in memory, in one process. Several instances behind a load balancer each have their own capacity and config.
-- `chokepoint import` reads OpenAPI 3.0 and 3.1, not Swagger 2.0, and follows only local `$ref`s (`#/components/...`).
+- `chokepoint import` follows only local `$ref`s (`#/components/...`, `#/definitions/...`). A string `pattern` is not used to generate matching text; the value is a random string. `uniqueItems` is not enforced.
 - The admin API has no authentication. Run chokepoint on a private network only; see [SECURITY.md](SECURITY.md).
 
 ## 🤝 Contributing
