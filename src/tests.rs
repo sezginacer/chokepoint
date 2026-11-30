@@ -170,7 +170,7 @@ async fn rate_limit_rejects_with_retry_after() {
 async fn full_queue_is_rejected_immediately() {
     let st = state(SLOW_ONE_SLOT);
     let first = spawn_get(&st, "/slow");
-    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+    until(|| st.in_flight() == 1).await;
 
     let r = get(&st, "/slow").await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -178,7 +178,7 @@ async fn full_queue_is_rejected_immediately() {
     assert_eq!(counter(&st, "rejected_queue_full"), 1);
 
     assert_eq!(first.await.unwrap().status, StatusCode::OK);
-    assert_eq!(st.gate.in_flight.load(SeqCst), 0);
+    assert_eq!(st.in_flight(), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -189,7 +189,7 @@ async fn queued_request_times_out() {
     st.cfg.store(Arc::new(cfg));
 
     let first = spawn_get(&st, "/slow");
-    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+    until(|| st.in_flight() == 1).await;
     let started = Instant::now();
     let r = get(&st, "/slow").await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -202,10 +202,43 @@ async fn queued_request_times_out() {
 async fn disconnecting_client_frees_its_slot() {
     let st = state(SLOW_ONE_SLOT);
     let first = spawn_get(&st, "/slow");
-    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+    until(|| st.in_flight() == 1).await;
     first.abort();
-    until(|| st.gate.in_flight.load(SeqCst) == 0).await;
+    until(|| st.in_flight() == 0).await;
+    assert_eq!(counter(&st, "client_gone"), 1);
     assert_eq!(get(&st, "/slow").await.status, StatusCode::OK);
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_mode_keeps_the_slot_until_the_work_is_done() {
+    let st = state(&format!("abandoned_requests: finish\n{SLOW_ONE_SLOT}"));
+    let started = Instant::now();
+    let first = spawn_get(&st, "/slow");
+    until(|| st.in_flight() == 1).await;
+    first.abort();
+    until(|| counter(&st, "client_gone") == 1).await;
+    assert_eq!(st.in_flight(), 1, "the client is gone, the worker is still busy");
+    assert_eq!(get(&st, "/slow").await.status, StatusCode::SERVICE_UNAVAILABLE, "so the next request is refused");
+
+    tokio::time::sleep(Duration::from_millis(1000).saturating_sub(started.elapsed()) + Duration::from_millis(1)).await;
+    until(|| st.in_flight() == 0).await;
+    assert_eq!(get(&st, "/slow").await.status, StatusCode::OK, "free again once the work ended");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_gives_up_in_the_queue_leaves_it() {
+    let st = state(
+        "capacity: { max_concurrency: 1, queue_size: 5, queue_timeout_ms: 0 }\nlatency: { dist: fixed, ms: 1000 }\nerrors: { error_rate: 0 }\nroutes: [{ path: /slow }]",
+    );
+    let first = spawn_get(&st, "/slow");
+    until(|| st.in_flight() == 1).await;
+    let waiting = spawn_get(&st, "/slow");
+    until(|| st.queued() == 1).await;
+    waiting.abort();
+    until(|| st.queued() == 0).await;
+    assert_eq!(counter(&st, "client_gone"), 1);
+    assert_eq!(first.await.unwrap().status, StatusCode::OK);
+    assert_eq!(counter(&st, "ok"), 1);
 }
 
 // ---------- latency and faults ----------
@@ -231,7 +264,7 @@ routes:
 
     // second request arrives while the first holds a slot: 2 in flight > 1
     let first = spawn_get(&st, "/slow");
-    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+    until(|| st.in_flight() == 1).await;
     let t = Instant::now();
     get(&st, "/slow").await;
     assert_eq!(t.elapsed(), Duration::from_millis(1500));
@@ -357,7 +390,7 @@ routes:
 async fn route_capacity_is_its_own_pool() {
     let st = state(ROUTE_LIMITS);
     let first = spawn_get(&st, "/pay");
-    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+    until(|| st.in_flight() == 1).await;
 
     let r = get(&st, "/pay").await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -380,7 +413,7 @@ routes:
   - { path: /other }",
     );
     let first = spawn_get(&st, "/pay");
-    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+    until(|| st.in_flight() == 1).await;
     let r = get(&st, "/other").await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(counter(&st, "rejected_queue_full"), 1);
@@ -434,7 +467,7 @@ routes:
 async fn route_limits_in_stats_and_metrics() {
     let st = state(ROUTE_LIMITS);
     let first = spawn_get(&st, "/pay");
-    until(|| st.gate.in_flight.load(SeqCst) == 1).await;
+    until(|| st.in_flight() == 1).await;
 
     let s = get(&st, "/__admin/stats").await.json();
     assert_eq!(s["routes"]["* /pay"]["in_flight"], 1);
@@ -792,4 +825,151 @@ async fn concurrent_config_changes_are_not_lost() {
         assert_eq!((c.errors.error_status, c.errors.hang_ms, c.network.bytes_per_sec), (599, 5, 9));
         assert!(matches!(c.latency, config::Latency::Fixed { ms } if ms == 1.0));
     }
+}
+
+// ---------- pods and load balancing ----------
+
+fn pod_requests(st: &AppState) -> Vec<u64> {
+    st.pods.load().iter().map(|p| p.requests.load(SeqCst)).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn round_robin_spreads_requests_evenly() {
+    let st = state("pods: { count: 3 }\nlatency: { dist: none }\nerrors: { error_rate: 0 }\nroutes: [{ path: /a }]");
+    for _ in 0..9 {
+        assert_eq!(get(&st, "/a").await.status, StatusCode::OK);
+    }
+    assert_eq!(pod_requests(&st), [3, 3, 3]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn random_balancer_uses_every_pod() {
+    let st = state(
+        "pods: { count: 4, balancer: random }\nlatency: { dist: none }\nerrors: { error_rate: 0 }\nroutes: [{ path: /a }]",
+    );
+    for _ in 0..400 {
+        get(&st, "/a").await;
+    }
+    let counts = pod_requests(&st);
+    assert!(counts.iter().all(|c| (50..=150).contains(c)), "about 100 each: {counts:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_pod_has_its_own_slots() {
+    let st = state(
+        "pods: { count: 3 }
+capacity: { max_concurrency: 1, queue_size: 0 }
+latency: { dist: fixed, ms: 1000 }
+errors: { error_rate: 0 }
+routes: [{ path: /slow }]",
+    );
+    let running: Vec<_> = (0..3).map(|_| spawn_get(&st, "/slow")).collect();
+    until(|| st.in_flight() == 3).await;
+    // capacity is per pod: 3 pods x 1 slot are busy, so the 4th request (pod 0 again) is refused
+    let r = get(&st, "/slow").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    for t in running {
+        assert_eq!(t.await.unwrap().status, StatusCode::OK);
+    }
+}
+
+const SICK_POD: &str = "
+pods:
+  count: 2
+  balancer: BALANCER
+  overrides: [{ pod: 1, latency: { dist: fixed, ms: 5000 } }]
+latency: { dist: fixed, ms: 10 }
+errors: { error_rate: 0 }
+routes: [{ path: /a }]
+";
+
+#[tokio::test(start_paused = true)]
+async fn round_robin_keeps_sending_to_a_sick_pod() {
+    let st = state(&SICK_POD.replace("BALANCER", "round_robin"));
+    let mut tasks = Vec::new();
+    for _ in 0..10 {
+        tasks.push(spawn_get(&st, "/a"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(pod_requests(&st), [5, 5], "half of the traffic lands on the slow pod");
+    let t = Instant::now();
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert!(t.elapsed() >= Duration::from_millis(4000), "callers wait for the sick pod");
+}
+
+#[tokio::test(start_paused = true)]
+async fn least_connections_avoids_a_sick_pod() {
+    let st = state(&SICK_POD.replace("BALANCER", "least_connections"));
+    let mut tasks = Vec::new();
+    for _ in 0..10 {
+        tasks.push(spawn_get(&st, "/a"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let counts = pod_requests(&st);
+    assert_eq!(counts[1], 1, "the stuck pod keeps its one request, new ones go elsewhere: {counts:?}");
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pod_overrides_for_errors_and_capacity() {
+    let st = state(
+        r#"
+pods:
+  count: 2
+  overrides:
+    - { pod: 0, errors: { error_rate: 1, error_status: 500, error_body: '{"pod":0}' } }
+    - { pod: 1, capacity: { max_concurrency: 0, queue_size: 0, reject_status: 429 } }
+latency: { dist: none }
+errors: { error_rate: 0 }
+routes: [{ path: /a }]
+"#,
+    );
+    let first = get(&st, "/a").await;
+    assert_eq!((first.status, first.body.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, r#"{"pod":0}"#));
+    assert_eq!(get(&st, "/a").await.status, StatusCode::OK, "pod 1: unlimited slots, no errors");
+}
+
+#[tokio::test(start_paused = true)]
+async fn changing_the_pod_count_keeps_existing_pods() {
+    let st = state(
+        "pods: { count: 2 }
+capacity: { max_concurrency: 1, queue_size: 5, queue_timeout_ms: 0 }
+latency: { dist: fixed, ms: 1000 }
+errors: { error_rate: 0 }
+routes: [{ path: /slow }]",
+    );
+    let first = spawn_get(&st, "/slow");
+    until(|| st.in_flight() == 1).await;
+    let pod0 = st.pods.load()[0].clone();
+
+    let r = call(&st, "PATCH", "/__admin/config", &[], r#"{"pods":{"count":3}}"#).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let pods = st.pods.load();
+    assert_eq!(pods.len(), 3);
+    assert!(Arc::ptr_eq(&pods[0], &pod0), "pod 0 keeps its state");
+    assert_eq!(pods[0].gate.in_flight.load(SeqCst), 1);
+
+    call(&st, "PATCH", "/__admin/config", &[], r#"{"pods":{"count":1}}"#).await;
+    assert_eq!(st.pods.load().len(), 1);
+    assert_eq!(first.await.unwrap().status, StatusCode::OK, "a request on a removed pod still finishes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn pods_in_stats_and_metrics() {
+    let st = state("pods: { count: 2 }\nlatency: { dist: none }\nerrors: { error_rate: 0 }\nroutes: [{ path: /a }]");
+    for _ in 0..3 {
+        get(&st, "/a").await;
+    }
+    let s = get(&st, "/__admin/stats").await.json();
+    assert_eq!(s["pods"][0]["requests"], 2);
+    assert_eq!(s["pods"][1]["requests"], 1);
+    let m = get(&st, "/metrics").await.body;
+    assert!(m.contains("chokepoint_pod_requests_total{pod=\"0\"} 2"), "{m}");
+    assert!(m.contains("chokepoint_config_pods 2"));
+    let single = state("routes: [{ path: /a }]");
+    assert!(!get(&single, "/metrics").await.body.contains("chokepoint_pod_"), "no per-pod series for one pod");
 }

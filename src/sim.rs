@@ -2,10 +2,11 @@
 //! a concurrency gate with a bounded queue, a token-bucket rate limiter,
 //! and latency sampling.
 
-use crate::config::{Capacity, Latency, LoadStep, RateLimit};
+use crate::config::{Balancer, Capacity, Latency, LoadStep, RateLimit};
 use rand_distr::{Distribution, LogNormal, Normal};
+use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -25,10 +26,11 @@ pub struct Gate {
     notify: Notify,
 }
 
-/// Holds one processing slot; frees it when dropped (also when the client disconnects).
-pub struct Permit<'a>(&'a Gate);
+/// Holds one processing slot; frees it when dropped. It owns its gate, so it can be
+/// moved into a task that outlives the request.
+pub struct Permit(Arc<Gate>);
 
-impl Drop for Permit<'_> {
+impl Drop for Permit {
     fn drop(&mut self) {
         self.0.in_flight.fetch_sub(1, SeqCst);
         self.0.notify.notify_one();
@@ -61,12 +63,12 @@ impl Gate {
     /// Waits for a slot. Queue size and timeout come from `cap`; the slot count is read
     /// through `live_max` on every try, so a raised limit also frees requests already waiting.
     pub async fn acquire(
-        &self,
+        self: &Arc<Self>,
         cap: &Capacity,
         live_max: impl Fn() -> usize,
-    ) -> Result<(Permit<'_>, usize), GateError> {
+    ) -> Result<(Permit, usize), GateError> {
         if let Some(n) = self.try_take(live_max()) {
-            return Ok((Permit(self), n));
+            return Ok((Permit(self.clone()), n));
         }
 
         let position = self.queued.fetch_add(1, SeqCst);
@@ -81,7 +83,7 @@ impl Gate {
             tokio::pin!(notified);
             notified.as_mut().enable(); // register before checking, so no wake-up is missed
             if let Some(n) = self.try_take(live_max()) {
-                return Ok((Permit(self), n));
+                return Ok((Permit(self.clone()), n));
             }
             match deadline {
                 Some(d) => {
@@ -104,9 +106,34 @@ impl Gate {
 /// so a PATCH does not reset the count of requests already in flight.
 #[derive(Debug, Default)]
 pub struct RouteState {
-    pub gate: Gate,
+    pub gate: Arc<Gate>,
     pub bucket: TokenBucket,
     pub max_concurrency: AtomicUsize,
+}
+
+/// One simulated pod: its own slots and queue, and how many requests it was given.
+#[derive(Debug, Default)]
+pub struct PodState {
+    pub gate: Arc<Gate>,
+    pub requests: AtomicU64,
+}
+
+/// Picks the pod for the next request. `next` is a shared round-robin counter.
+pub fn pick_pod(balancer: Balancer, pods: &[Arc<PodState>], next: &AtomicUsize) -> usize {
+    let n = pods.len();
+    if n <= 1 {
+        return 0;
+    }
+    let turn = next.fetch_add(1, SeqCst);
+    match balancer {
+        Balancer::RoundRobin => turn % n,
+        Balancer::Random => rand::random_range(0..n),
+        // Fewest requests in progress or waiting; ties go round-robin so load still spreads.
+        Balancer::LeastConnections => (0..n)
+            .map(|k| (turn + k) % n)
+            .min_by_key(|&i| pods[i].gate.in_flight.load(SeqCst) + pods[i].gate.queued.load(SeqCst))
+            .unwrap_or(0),
+    }
 }
 
 // ---------- rate limit ----------
@@ -177,7 +204,6 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use arc_swap::ArcSwap;
-    use std::sync::Arc;
 
     fn cfg(max: usize, queue: usize, timeout_ms: u64) -> Arc<ArcSwap<Config>> {
         let c = Config {
@@ -192,7 +218,7 @@ mod tests {
         Arc::new(ArcSwap::from_pointee(c))
     }
 
-    async fn acquire<'a>(gate: &'a Gate, cfg: &ArcSwap<Config>) -> Result<(Permit<'a>, usize), GateError> {
+    async fn acquire(gate: &Arc<Gate>, cfg: &ArcSwap<Config>) -> Result<(Permit, usize), GateError> {
         let cap = cfg.load().capacity.clone();
         gate.acquire(&cap, || cfg.load().capacity.max_concurrency).await
     }
@@ -209,7 +235,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn takes_free_slots_and_releases_them() {
-        let (gate, cfg) = (Gate::default(), cfg(2, 0, 100));
+        let (gate, cfg) = (Arc::new(Gate::default()), cfg(2, 0, 100));
         let (a, n1) = acquire(&gate, &cfg).await.unwrap();
         let (b, n2) = acquire(&gate, &cfg).await.unwrap();
         assert_eq!((n1, n2), (1, 2));
@@ -220,7 +246,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn unlimited_when_max_is_zero() {
-        let (gate, cfg) = (Gate::default(), cfg(0, 0, 100));
+        let (gate, cfg) = (Arc::new(Gate::default()), cfg(0, 0, 100));
         let mut held = Vec::new();
         for _ in 0..500 {
             held.push(acquire(&gate, &cfg).await.unwrap());
@@ -246,7 +272,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn times_out_in_the_queue() {
-        let (gate, cfg) = (Gate::default(), cfg(1, 5, 100));
+        let (gate, cfg) = (Arc::new(Gate::default()), cfg(1, 5, 100));
         let _held = acquire(&gate, &cfg).await.unwrap();
         let start = Instant::now();
         assert!(matches!(acquire(&gate, &cfg).await, Err(GateError::QueueTimeout)));

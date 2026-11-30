@@ -14,7 +14,7 @@ but with **capacity, queueing, latency and failures you control**, even mid-test
 ![Prometheus](https://img.shields.io/badge/metrics-Prometheus-e6522c?logo=prometheus&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Why](#-why) · [Quick start](#-quick-start) · [OpenAPI import](#-start-from-an-openapi-spec) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Templates](#-response-templates) · [Variants](#-response-variants) · [Per-route limits](#-per-route-limits) · [Network faults](#-network-faults) · [Live changes](#-change-it-while-the-test-runs) · [Timeline](#%EF%B8%8F-timeline) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Metrics](#-metrics)
+[Why](#-why) · [Compared](#-compared-to-other-tools) · [Quick start](#-quick-start) · [OpenAPI import](#-start-from-an-openapi-spec) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Templates](#-response-templates) · [Variants](#-response-variants) · [Per-route limits](#-per-route-limits) · [Pods](#-several-pods-behind-a-load-balancer) · [Network faults](#-network-faults) · [Live changes](#-change-it-while-the-test-runs) · [Timeline](#%EF%B8%8F-timeline) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Metrics](#-metrics)
 
 </div>
 
@@ -86,6 +86,27 @@ Templates that echo the request, generators for ids, numbers and dates, and vari
 </td>
 </tr>
 </table>
+
+## 🆚 Compared to other tools
+
+chokepoint is narrow on purpose: it models a dependency **that runs out of capacity**. Other tools are broader, and they combine well with it.
+
+| | chokepoint | [WireMock](https://wiremock.org) | [Toxiproxy](https://github.com/Shopify/toxiproxy) | [Mountebank](https://www.mbtest.org) |
+|---|---|---|---|---|
+| What it is | Simulated HTTP service | HTTP stub server | TCP proxy in front of a real service | Multi-protocol stub server |
+| Answers on its own | Yes, templated | Yes, templated | No, needs the real service | Yes |
+| Latency | Distributions, load curve, per route, per pod | Fixed and random delays | Latency with jitter, bandwidth | Fixed waits |
+| **Slots, queue, queue timeout, rejections** | **Yes** | No | No | No |
+| **Latency that grows with load** | **Yes** | No | No | No |
+| Rate limit (429) | Yes, service and route | No | No | No |
+| Several pods behind a balancer | Yes | No | No | No |
+| Network faults | Reset, truncate, slow body | Reset, empty or malformed response, slow body | Richest: reset, timeout, slicer, slow close, bandwidth, … | Some |
+| Changes during a test | Admin API and scripted timeline | Admin API | Admin API | Admin API |
+| Record and playback, stateful scenarios | No | Yes | — | Proxy recording |
+| Protocols | HTTP | HTTP(S) | Any TCP | HTTP(S), TCP, SMTP |
+| Runs as | One small binary | JVM | Go binary | Node.js |
+
+**When to use which.** Use **chokepoint** when the question is "what does my app do when this dependency saturates, queues and recovers?". Use **WireMock** or **Mountebank** for detailed functional stubbing: rich request matching, stateful scenarios, recording real traffic. Use **Toxiproxy** for connection-level faults against a real service or database. Toxiproxy in front of chokepoint gives you both: capacity behaviour and low-level network faults.
 
 ## 🚀 Quick start
 
@@ -280,6 +301,8 @@ routes:
 | | `error_status`, `error_body` | `500`, JSON | The injected error |
 | | `hang_rate`, `hang_ms` | `0`, `60000` | Share that holds a slot for `hang_ms`, then gets `504` |
 | `network` | `reset_rate`, `truncate_rate`, `bytes_per_sec` | `0`, `0`, `0` | [Network faults](#-network-faults) |
+| `pods` | `count`, `balancer`, `overrides[]` | `1`, `round_robin`, none | [Several pods](#-several-pods-behind-a-load-balancer). With more than one pod, `capacity` is per pod |
+| `abandoned_requests` | `cancel` or `finish` | `cancel` | What a worker does when its client disconnects: free the slot at once, or [finish the work](#what-a-worker-does-when-the-client-gives-up) |
 | `timeline` | `autostart`, `steps[]` (`at`, `patch` or `reset`) | `true`, empty | [Scheduled config changes](#%EF%B8%8F-timeline) |
 | `routes[]` | `method` | any | HTTP method, or `*` |
 | | `path` | `/*` | `:name` captures a segment; a trailing `*` matches the rest |
@@ -447,6 +470,27 @@ Route rejections use the route's own `reject_status` and `status`, and are count
 
 Route counters survive config changes: a `PATCH` keeps the in-flight count, queue and rate-limit tokens of every route with the same method and path. Raising a route's `max_concurrency` lets its waiting requests in at once.
 
+## 🧱 Several pods behind a load balancer
+
+A real service is often several pods behind a load balancer, each with its own workers and queue. One stuck pod is a common outage: the balancer keeps sending it a share of the traffic.
+
+```yaml
+capacity: { max_concurrency: 10, queue_size: 50 }   # per pod
+pods:
+  count: 4
+  balancer: round_robin          # random | least_connections
+  overrides:
+    - { pod: 2, latency: { dist: fixed, ms: 3000 } }   # pod 2 is stuck
+```
+
+- Pods are numbered from 0. An override can set a pod's `latency`, `errors`, `network` and `capacity`; it wins over the route and service settings, since a sick pod is sick for every route.
+- `round_robin` keeps sending a quarter of the traffic to the stuck pod. `least_connections` sends new requests to the pod with the fewest in progress or waiting, so it steers around a stuck one.
+- Rate limits and per-route limits stay service-wide.
+- Change the pod count or overrides with `PATCH` or a [timeline](#%EF%B8%8F-timeline) step: "pod 2 gets stuck at 60 s". Pods that remain keep their state.
+- Per-pod metrics: `chokepoint_pod_in_flight`, `chokepoint_pod_queued`, `chokepoint_pod_requests_total`, with a `pod` label.
+
+With one pod, the default, everything behaves as before.
+
 ## 🔌 Network faults
 
 Real outages are often not clean error responses. `network` changes how a response is delivered, globally or per route:
@@ -555,6 +599,14 @@ With `-e MODE=timeline`, the script starts the [timeline](#%EF%B8%8F-timeline) i
 > [!IMPORTANT]
 > Use a constant arrival rate, not a fixed number of looping users. With looping users, a slow dependency makes every user wait, so the offered load drops just when it matters. Your graphs then look calmer than production would be.
 
+### What a worker does when the client gives up
+
+By default, when a client disconnects (its timeout fired), chokepoint frees the slot at once. Most real servers do not notice: they finish the work, and the worker stays busy for nothing. Set `abandoned_requests: finish` to simulate that. It is what makes timeouts and retries expensive, and it is needed to see a retry storm as it happens in production. Requests whose client left are counted as `client_gone`.
+
+[`examples/retry-storm`](examples/retry-storm/README.md) shows this end to end: a 10-second slowdown, and an app that retries three times at once keeps the dependency overloaded for almost 20 seconds after it recovered, while one jittered retry recovers in 1.5 seconds.
+
+[![Retry storm: naive vs tuned retries](examples/retry-storm/retry-storm.svg)](examples/retry-storm/README.md)
+
 **While chokepoint struggles, watch your app for:**
 
 - 📊 p50 and p99 latency, throughput and error rate
@@ -582,9 +634,10 @@ If that is below the incoming rate, the queue built up during an outage never dr
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `chokepoint_requests_total{outcome}` | counter | `ok` · `error_injected` · `hang_injected` · `rejected_queue_full` · `rejected_queue_timeout` · `rejected_rate_limit` · `rejected_route_queue_full` · `rejected_route_queue_timeout` · `rejected_route_rate_limit` · `not_found` |
-| `chokepoint_in_flight` | gauge | Requests holding a slot |
-| `chokepoint_queued` | gauge | Requests waiting for a slot |
+| `chokepoint_requests_total{outcome}` | counter | `ok` · `error_injected` · `hang_injected` · `rejected_queue_full` · `rejected_queue_timeout` · `rejected_rate_limit` · `rejected_route_queue_full` · `rejected_route_queue_timeout` · `rejected_route_rate_limit` · `not_found` · `client_gone` |
+| `chokepoint_in_flight` | gauge | Requests holding a slot, over all pods |
+| `chokepoint_queued` | gauge | Requests waiting for a slot, over all pods |
+| `chokepoint_pod_in_flight{pod}`, `chokepoint_pod_queued{pod}`, `chokepoint_pod_requests_total{pod}`, `chokepoint_config_pods` | gauge, counter | Per pod, when there is more than one |
 | `chokepoint_response_seconds` | histogram | Arrival to response, for requests that got a slot |
 | `chokepoint_queue_wait_seconds` | histogram | Time spent waiting for a slot |
 | `chokepoint_config_*` | gauge | Current limits, so config changes show up on your graphs |
@@ -593,6 +646,19 @@ If that is below the incoming rate, the queue built up during an outage never dr
 | `chokepoint_timeline_running`, `chokepoint_timeline_applied_steps`, `chokepoint_timeline_skipped_steps` | gauge | Timeline progress, to mark steps on your graphs |
 
 Put these next to your app's own metrics on one dashboard. That is where cause and effect become visible. [`deploy/prometheus.yml`](deploy/prometheus.yml) has a commented-out job for adding your app.
+
+## ⚡ Performance
+
+One process on an Apple M1 Pro, with the load generator on the same machine (so these are lower bounds):
+
+| | |
+|---|---|
+| Throughput, simple route | 83,400 requests/s |
+| With templates and variant conditions | 67,900 requests/s |
+| Added latency, at 2,000 requests/s | 1 to 2.5 ms over the configured 50 ms (p50 51.1 ms, p99 52.4 ms) |
+| Slow requests held at once | 10,000+ with a 1 s latency, about 40 KB each |
+
+The dependencies chokepoint stands in for usually handle tens to hundreds of requests at once, so a single process is rarely the bottleneck. Method, caveats and commands: [`bench/`](bench/README.md).
 
 ## 💡 Tips
 
@@ -603,7 +669,7 @@ Put these next to your app's own metrics on one dashboard. That is where cause a
 ## 🧭 Limitations
 
 - Network faults work at the HTTP level. Lower-level faults, such as packet loss or a slow TCP handshake, need a tool like [Toxiproxy](https://github.com/Shopify/toxiproxy) in front of chokepoint.
-- State lives in memory, in one process. Several instances behind a load balancer each have their own capacity and config.
+- State lives in memory, in one process. Several instances behind a load balancer each have their own capacity and config; to simulate several pods, use [`pods`](#-several-pods-behind-a-load-balancer) in one process instead.
 - `chokepoint import` follows only local `$ref`s (`#/components/...`, `#/definitions/...`). A string `pattern` is not used to generate matching text; the value is a random string. `uniqueItems` is not enforced.
 - The admin API has no authentication. Run chokepoint on a private network only; see [SECURITY.md](SECURITY.md).
 

@@ -41,6 +41,16 @@ errors:
   hang_rate: 0.0           # share that holds a slot for hang_ms, then gets 504
   hang_ms: 30000
 
+# The service as several pods behind a load balancer; capacity is then per pod.
+# pods:
+#   count: 4
+#   balancer: round_robin          # random | least_connections
+#   overrides: [{ pod: 2, latency: { dist: fixed, ms: 3000 } }]   # one stuck pod
+
+# When a client disconnects: cancel frees the slot at once; finish keeps the worker
+# busy until the work is done, as most real servers do (needed to see retry storms).
+abandoned_requests: cancel
+
 # Default network faults: how the response is delivered, not what it says.
 network:
   reset_rate: 0            # close the connection before sending anything

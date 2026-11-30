@@ -1,0 +1,17 @@
+# The dependency for the retry-storm example: 20 workers, ~50 ms per request,
+# so it carries about 340 requests/s. Work for clients that time out is finished
+# anyway, as in most real servers.
+listen: "127.0.0.1:18200"
+capacity: { max_concurrency: 20, queue_size: 400, queue_timeout_ms: 10000 }
+latency: { dist: lognormal, median_ms: 50, p99_ms: 150 }
+errors: { error_rate: 0 }
+abandoned_requests: finish
+routes:
+  - { method: GET, path: /v1/orders/:id, body: '{"id":"{{path.id}}","status":"PAID"}' }
+
+# A 10 s slowdown: at 250 ms per request the 20 workers carry only ~74 requests/s.
+timeline:
+  autostart: false
+  steps:
+    - { at: 20s, patch: { latency: { dist: lognormal, median_ms: 250, p99_ms: 600 } } }
+    - { at: 30s, reset: true }
