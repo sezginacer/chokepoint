@@ -58,6 +58,10 @@ jobs:
           key: ${{ matrix.target }}
       - if: matrix.cross
         uses: taiki-e/install-action@cross
+      - uses: taiki-e/install-action@cargo-about
+      - name: Third-party licenses
+        # Fails if a dependency's license is not accepted in about.toml.
+        run: cargo about generate --fail about.hbs > THIRD_PARTY_LICENSES.txt
       - name: Build
         run: ${{ matrix.cross && 'cross' || 'cargo' }} build --release --locked --target ${{ matrix.target }}
       - name: Package
@@ -66,7 +70,7 @@ jobs:
         run: |
           name="chokepoint-v${{ needs.check-version.outputs.version }}-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/chokepoint" README.md LICENSE CHANGELOG.md config.yaml "dist/$name/"
+          cp "target/${{ matrix.target }}/release/chokepoint" README.md LICENSE THIRD_PARTY_LICENSES.txt CHANGELOG.md config.yaml "dist/$name/"
           cp -r examples k6 "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")

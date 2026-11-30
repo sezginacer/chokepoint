@@ -26,6 +26,9 @@ cargo install cargo-audit   # or: brew install cargo-audit
 make audit
 ```
 
+Adding a dependency: its license must be listed in `about.toml`, or the release stops.
+Only permissive licenses are accepted. `make licenses` (needs `cargo-about`) shows the result.
+
 Without `make`, the equivalents are:
 
 ```bash

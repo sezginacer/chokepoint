@@ -89,7 +89,7 @@ Templates that echo the request, generators for ids, numbers and dates, and vari
 
 ## 🚀 Quick start
 
-**Download a binary** from the [latest release](https://github.com/sezginacer/chokepoint/releases/latest). Each archive holds the `chokepoint` binary, this README, the example config, sample OpenAPI specs and the k6 scenario.
+**Download a binary** from the [latest release](https://github.com/sezginacer/chokepoint/releases/latest). Each archive holds the `chokepoint` binary, this README, the example config, sample OpenAPI specs, the k6 scenario, and `THIRD_PARTY_LICENSES.txt` with the licenses of the open source crates built into the binary.
 
 | System | Archive |
 |---|---|
@@ -147,6 +147,7 @@ Point your app's dependency URL at `http://<chokepoint-host>:8080`.
 | `make run` | Build and run with `CONFIG` (default `config.yaml`) |
 | `make check` | Format check, clippy and tests, the same as CI |
 | `make coverage` | Line coverage report (needs [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)) |
+| `make licenses` | Write `THIRD_PARTY_LICENSES.txt` for the dependencies (needs [`cargo-about`](https://github.com/EmbarkStudios/cargo-about)) |
 | `make audit` | Check dependencies for known vulnerabilities (needs [`cargo-audit`](https://github.com/rustsec/rustsec/tree/main/cargo-audit)) |
 | `make load` | Run the k6 scenario. Takes `APP_URL`, `MOCK_URL`, `RATE`, `PHASE_S`, `MODE` |
 | `make import SPEC=api.yaml` | Write `config.generated.yaml` from an OpenAPI spec (`OUT=` to choose the file) |

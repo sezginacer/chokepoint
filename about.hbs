@@ -1,0 +1,24 @@
+Third-party licenses for chokepoint
+===================================
+
+chokepoint itself is released under the MIT license (see LICENSE). Its binaries
+include the following open source crates, under the licenses below.
+
+Overview
+--------
+{{#each overview}}
+- {{{name}}}: {{count}} crate(s)
+{{/each}}
+
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{{name}}} ({{id}})
+
+Used by:
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

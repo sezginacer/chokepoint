@@ -14,6 +14,9 @@ version may change the config format; such changes are listed here.
 ### Added
 - Dependency audit against the RustSec advisory database in CI, on dependency changes and
   weekly; `make audit`.
+- Release archives include `THIRD_PARTY_LICENSES.txt` with the licenses of every crate in
+  the binary. `about.toml` lists the accepted licenses; any other license stops the release.
+  `make licenses`.
 
 ## [0.1.0] - 2026-11-30
 
