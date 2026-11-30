@@ -1,0 +1,18 @@
+# chokepoint configuration for the benchmarks in bench/README.md.
+listen: "127.0.0.1:18300"
+capacity: { max_concurrency: 0, queue_size: 0 }   # unlimited: measure chokepoint, not a limit
+latency: { dist: none }
+errors: { error_rate: 0 }
+routes:
+  - { method: GET, path: /plain, body: '{"ok":true}' }
+  - method: POST
+    path: /template/:id
+    headers: { X-Request-Id: "{{header.x-request-id | default:'none'}}" }
+    body: >-
+      {"id":"{{path.id}}","customer":"{{body.customer.name}}","qty":{{body.items[0].qty | json}},
+      "uuid":"{{uuid}}","at":"{{now.iso}}","score":{{random.int(1, 100)}}}
+    responses:
+      - { when: { body.amount: { gt: 1000 } }, status: 402 }
+      - { when: { header.x-scenario: decline }, status: 422 }
+  - { method: GET, path: /sleep50, latency: { dist: fixed, ms: 50 } }
+  - { method: GET, path: /sleep1000, latency: { dist: fixed, ms: 1000 } }

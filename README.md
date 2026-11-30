@@ -594,6 +594,19 @@ If that is below the incoming rate, the queue built up during an outage never dr
 
 Put these next to your app's own metrics on one dashboard. That is where cause and effect become visible. [`deploy/prometheus.yml`](deploy/prometheus.yml) has a commented-out job for adding your app.
 
+## ⚡ Performance
+
+One process on an Apple M1 Pro, with the load generator on the same machine (so these are lower bounds):
+
+| | |
+|---|---|
+| Throughput, simple route | 83,400 requests/s |
+| With templates and variant conditions | 67,900 requests/s |
+| Added latency, at 2,000 requests/s | 1 to 2.5 ms over the configured 50 ms (p50 51.1 ms, p99 52.4 ms) |
+| Slow requests held at once | 10,000+ with a 1 s latency, about 40 KB each |
+
+The dependencies chokepoint stands in for usually handle tens to hundreds of requests at once, so a single process is rarely the bottleneck. Method, caveats and commands: [`bench/`](bench/README.md).
+
 ## 💡 Tips
 
 - Run chokepoint and the load generator on different machines from your app, so they do not compete for CPU.
