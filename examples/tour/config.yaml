@@ -1,0 +1,104 @@
+# A made-up "shop backend" that uses every chokepoint feature, for tour.py.
+#   ./target/release/chokepoint examples/tour/config.yaml
+listen: "127.0.0.1:18080"
+log_requests: true                 # one line per request on stdout
+abandoned_requests: finish         # work goes on after the client gives up
+
+capacity: { max_concurrency: 50, queue_size: 100, queue_timeout_ms: 2000 }   # per pod
+latency: { dist: lognormal, median_ms: 30, p99_ms: 120 }
+errors: { error_rate: 0 }
+
+# Two pods behind a round-robin balancer. tour.py makes pod 1 stuck for one step.
+pods:
+  count: 2
+  balancer: round_robin
+
+routes:
+  - method: GET
+    path: /v1/health
+    body: '{"status":"UP"}'
+
+  # Templates: path, query and headers; generators; a request header echoed back.
+  - method: GET
+    path: /v1/customers/:id
+    echo_headers: [x-request-id]
+    headers: { X-Tenant: "{{header.x-tenant | default:'public' | upper}}" }
+    body: >-
+      {"id":"{{path.id}}","name":"Customer {{path.id}}","tier":{{random.pick('gold','silver','bronze') | json}},
+      "include":"{{query.include | default:'none'}}","fetchedAt":"{{now.iso}}"}
+
+  # Request body echoed; variants chosen by conditions on the body and headers.
+  - method: POST
+    path: /v1/orders
+    status: 201
+    body: >-
+      {"orderId":"{{uuid}}","number":{{seq(1000)}},"customer":{{body.customer | json}},
+      "amount":{{body.amount | default:0 | json}},"firstSku":{{body.items[0].sku | json}},"status":"CONFIRMED"}
+    responses:
+      - when: { body.amount: { gt: 10000 } }
+        status: 402
+        body: '{"error":"LIMIT_EXCEEDED","limit":10000,"amount":{{body.amount | json}}}'
+      - when: { header.x-scenario: decline }
+        status: 422
+        headers: { X-Decline-Reason: insufficient_funds }
+        body: '{"error":"CARD_DECLINED"}'
+      - when: { body.items: { exists: false } }
+        status: 400
+        body: '{"error":"ITEMS_REQUIRED"}'
+
+  # Weighted variants: mostly fine, sometimes empty, now and then slow and failing.
+  - method: GET
+    path: /v1/recommendations
+    body: '{"items":["SKU-1","SKU-2","SKU-3"]}'
+    responses:
+      - { weight: 60 }
+      - { weight: 25, body: '{"items":[]}' }
+      - { weight: 15, status: 503, body: '{"error":"MODEL_UNAVAILABLE"}', latency: { dist: fixed, ms: 400 } }
+
+  # Its own rate limit: 2 requests, then about 2 per second.
+  - method: GET
+    path: /v1/search
+    rate_limit: { rps: 2, burst: 2 }
+    body: '{"query":"{{query.q}}","results":{{random.int(0, 50)}}}'
+
+  # Its own small pool: 2 at a time, 2 waiting, 300 ms wait at most; slow work.
+  - method: POST
+    path: /v1/payments
+    capacity: { max_concurrency: 2, queue_size: 2, queue_timeout_ms: 300 }
+    latency: { dist: fixed, ms: 400 }
+    body: '{"paymentId":"{{uuid}}","status":"APPROVED"}'
+
+  - method: GET
+    path: /v1/flaky
+    errors: { error_rate: 0.5, error_status: 500, error_body: '{"error":"INTERNAL"}' }
+    body: '{"ok":true}'
+
+  - method: GET
+    path: /v1/stuck
+    errors: { hang_rate: 1, hang_ms: 2000 }
+
+  # Network faults.
+  - method: GET
+    path: /v1/reports/:id
+    body: '{"report":"{{path.id}}","rows":"{{random.string(200)}}"}'
+    network: { truncate_rate: 1 }
+  - method: GET
+    path: /v1/legacy
+    network: { reset_rate: 1 }
+  - method: GET
+    path: /v1/export
+    content_type: text/csv
+    body: "{{random.string(3000)}}{{random.string(3000)}}"
+    network: { bytes_per_sec: 2000 }
+
+  # A form body.
+  - method: POST
+    path: /v1/login
+    body: '{"user":"{{body.username}}","token":"{{random.hex(32)}}"}'
+
+# A scripted slowdown, started by tour.py with POST /__admin/timeline/start.
+timeline:
+  autostart: false
+  steps:
+    - { at: 1500ms, patch: { latency: { dist: fixed, ms: 300 } } }
+    - { at: 3500ms, reset: true }

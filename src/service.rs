@@ -27,7 +27,8 @@ pub async fn handle(
     let log = st.cfg.load().log_requests.then(|| LogLine::new(&method, &uri));
     let tally = Tally::new(&st.metrics, log);
     let resp = serve(&st, &method, &uri, &headers, &body, &tally).await;
-    tally.note(|l| l.status = Some(resp.status().as_u16()));
+    // A reset sends no status line at all.
+    tally.note(|l| l.status = (l.fault != Some(NetFault::Reset.name())).then(|| resp.status().as_u16()));
     resp
 }
 

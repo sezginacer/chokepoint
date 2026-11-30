@@ -7,6 +7,11 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+### Added
+- `log_requests: true`: one line per request with route, pod, response or variant, outcome,
+  status, queue wait, total time and network fault.
+- `examples/tour`: a server config using every feature and a script that tries each one.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

@@ -302,6 +302,7 @@ routes:
 | | `hang_rate`, `hang_ms` | `0`, `60000` | Share that holds a slot for `hang_ms`, then gets `504` |
 | `network` | `reset_rate`, `truncate_rate`, `bytes_per_sec` | `0`, `0`, `0` | [Network faults](#-network-faults) |
 | `pods` | `count`, `balancer`, `overrides[]` | `1`, `round_robin`, none | [Several pods](#-several-pods-behind-a-load-balancer). With more than one pod, `capacity` is per pod |
+| `log_requests` | `true` or `false` | `false` | One line per request on stdout; see [Request log](#-request-log) |
 | `abandoned_requests` | `cancel` or `finish` | `cancel` | What a worker does when its client disconnects: free the slot at once, or [finish the work](#what-a-worker-does-when-the-client-gives-up) |
 | `timeline` | `autostart`, `steps[]` (`at`, `patch` or `reset`) | `true`, empty | [Scheduled config changes](#%EF%B8%8F-timeline) |
 | `routes[]` | `method` | any | HTTP method, or `*` |
@@ -629,6 +630,24 @@ If that is below the incoming rate, the queue built up during an outage never dr
 
 > [!WARNING]
 > In our test, a last `load_curve` step of `extra_ms: 200` left the recovery phase stuck at p50 1.22 s and 37 % failures, even though capacity had been restored. Use it on purpose to test your app against that state. Otherwise, keep the formula above your test rate.
+
+## 🧾 Request log
+
+With `log_requests: true`, chokepoint prints one line per request when it ends:
+
+```
+2026-11-30T19:35:32.813Z POST /v1/payments route="POST /v1/payments" pod=- response=- outcome=rejected_route_queue_timeout status=503 queue_ms=- total_ms=301.4 fault=-
+2026-11-30T19:35:36.290Z GET /v1/legacy route="GET /v1/legacy" pod=1 response=default outcome=ok status=- queue_ms=0.0 total_ms=47.6 fault=reset
+```
+
+`route` is the matched route, `pod` the pod that served it (with more than one), `response` the route's own response or the variant used (`responses[0]`, …), `outcome` the same names as the metrics, `queue_ms` the wait for a slot, `fault` a network fault. The time is when the request arrived. `-` means it did not apply: a reset sends no status, a rejected request got no pod. It costs some throughput, so keep it for debugging and demos.
+
+**A guided tour.** [`examples/tour`](examples/tour) has a server config that uses every feature and a Python script (standard library only) that tries each one and prints every request and response:
+
+```bash
+./target/release/chokepoint examples/tour/config.yaml     # one terminal: the request log
+python3 examples/tour/tour.py                              # another: the requests and responses
+```
 
 ## 📈 Metrics
 
