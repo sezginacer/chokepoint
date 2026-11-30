@@ -7,18 +7,18 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
 ### Added
 - `pods`: the service as several pods behind a `round_robin`, `random` or
-  `least_connections` balancer, each with its own slots and queue; per-pod overrides for
-  latency, errors, network faults and capacity; per-pod metrics.
+  `least_connections` balancer, each with its own slots and queue (`capacity` then applies
+  per pod); per-pod overrides for latency, errors, network faults and capacity; per-pod
+  metrics. With one pod, the default, nothing changes.
 - `abandoned_requests: finish` keeps a request's work and slot after its client
   disconnects, as most real servers do. Such requests are counted as `client_gone`.
 - `examples/retry-storm`: a slowdown with naive and tuned retries, with charts.
 - Benchmarks in `bench/` and a Performance section in the README.
 - A comparison with WireMock, Toxiproxy and Mountebank in the README.
-
-### Changed
-- `capacity` applies per pod when `pods.count` is above 1.
 
 ## [0.1.1] - 2026-11-30
 
@@ -77,6 +77,7 @@ The first release.
 - Dockerfile, Docker Compose setup with Prometheus, Makefile, CI with a coverage gate,
   and release binaries for Linux (static) and macOS.
 
-[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/sezginacer/chokepoint/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/sezginacer/chokepoint/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/sezginacer/chokepoint/releases/tag/v0.1.0
