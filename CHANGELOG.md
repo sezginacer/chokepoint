@@ -7,6 +7,8 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-30
+
 ### Changed
 - YAML is read and written with `yaml_serde`, the maintained successor of the deprecated
   `serde_yaml`. This also drops `unsafe-libyaml`, flagged as unmaintained (RUSTSEC-2024-0449).
@@ -62,5 +64,6 @@ The first release.
 - Dockerfile, Docker Compose setup with Prometheus, Makefile, CI with a coverage gate,
   and release binaries for Linux (static) and macOS.
 
-[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/sezginacer/chokepoint/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/sezginacer/chokepoint/releases/tag/v0.1.0
