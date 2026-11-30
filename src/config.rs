@@ -1,5 +1,6 @@
+use crate::matching::{self, Condition};
 use crate::sim::RouteState;
-use crate::template::{Escape, Template};
+use crate::template::{Ctx, Escape, Template};
 use axum::http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -148,6 +149,11 @@ pub struct Route {
     pub body: String,
     pub latency: Option<Latency>,
     pub errors: Option<Errors>,
+    /// Request headers copied to the response when present, e.g. [x-request-id].
+    pub echo_headers: Vec<String>,
+    /// Alternative responses: the first variant whose `when` matches, else one of the
+    /// variants with a `weight`, else the route's own response.
+    pub responses: Vec<Variant>,
     /// This route's own slots and queue, checked before the service-wide ones.
     pub capacity: Option<Capacity>,
     /// This route's own rate limit, checked before the service-wide one.
@@ -171,11 +177,107 @@ impl Route {
     }
 }
 
+/// One alternative response of a route. Missing fields come from the route;
+/// `headers` are added to (and override) the route's headers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Variant {
+    /// Conditions on the request, all of which must hold, e.g. { body.amount: { gt: 100 } }.
+    pub when: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Relative chance among the variants without `when`.
+    pub weight: Option<f64>,
+    pub status: Option<u16>,
+    pub content_type: Option<String>,
+    pub headers: HashMap<String, String>,
+    pub body: Option<String>,
+    pub latency: Option<Latency>,
+}
+
+/// A response ready to render.
+#[derive(Debug)]
+pub struct CompiledResponse {
+    pub status: u16,
+    pub content_type: String,
+    pub escape: Escape,
+    pub body: Template,
+    pub headers: Vec<(HeaderName, Template)>,
+    pub echo_headers: Vec<HeaderName>,
+    pub latency: Option<Latency>,
+}
+
 #[derive(Debug)]
 pub struct CompiledRoute {
-    pub body: Template,
-    pub escape: Escape,
-    pub headers: Vec<(HeaderName, Template)>,
+    pub default: CompiledResponse,
+    pub conditional: Vec<(Vec<Condition>, CompiledResponse)>,
+    pub weighted: Vec<(f64, CompiledResponse)>,
+}
+
+impl CompiledRoute {
+    /// Picks the response for this request.
+    pub fn select(&self, ctx: &Ctx) -> &CompiledResponse {
+        if let Some((_, r)) = self.conditional.iter().find(|(conds, _)| matching::all_match(conds, ctx)) {
+            return r;
+        }
+        if !self.weighted.is_empty() {
+            let total: f64 = self.weighted.iter().map(|(w, _)| w).sum();
+            let mut roll = rand::random::<f64>() * total;
+            for (w, r) in &self.weighted {
+                if roll < *w {
+                    return r;
+                }
+                roll -= w;
+            }
+            return &self.weighted[self.weighted.len() - 1].1;
+        }
+        &self.default
+    }
+}
+
+/// The raw parts of one response, before compiling.
+struct ResponseSpec<'a> {
+    status: u16,
+    content_type: &'a str,
+    headers: &'a HashMap<String, String>,
+    body: &'a str,
+    latency: Option<&'a Latency>,
+}
+
+/// Compiles one response; `what` names it in error messages.
+fn compile_response(
+    what: &str,
+    params: &[&str],
+    echo_headers: &[HeaderName],
+    spec: ResponseSpec,
+) -> Result<CompiledResponse, String> {
+    let ResponseSpec { status, content_type, headers, body, latency } = spec;
+    check_status(&format!("{what} status"), status)?;
+    if let Some(l) = latency {
+        check_latency(l)?;
+    }
+    let body_t = Template::compile(body, params).map_err(|e| format!("{what} body: {e}"))?;
+    let mut compiled_headers = Vec::new();
+    let mut names: Vec<_> = headers.keys().collect();
+    names.sort(); // stable order
+    for k in names {
+        let v = &headers[k];
+        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| format!("bad header name: {k}"))?;
+        let t = Template::compile(v, params).map_err(|e| format!("{what} header {k}: {e}"))?;
+        if t.is_static() {
+            HeaderValue::from_str(v).map_err(|_| format!("bad header value for {k}"))?;
+        }
+        compiled_headers.push((name, t));
+    }
+    let escape = if content_type.to_ascii_lowercase().contains("json") { Escape::Json } else { Escape::None };
+    HeaderValue::from_str(content_type).map_err(|_| format!("{what}: bad content_type"))?;
+    Ok(CompiledResponse {
+        status,
+        content_type: content_type.to_string(),
+        escape,
+        body: body_t,
+        headers: compiled_headers,
+        echo_headers: echo_headers.to_vec(),
+        latency: latency.cloned(),
+    })
 }
 
 impl Default for Route {
@@ -189,6 +291,8 @@ impl Default for Route {
             body: "{}".into(),
             latency: None,
             errors: None,
+            echo_headers: vec![],
+            responses: vec![],
             capacity: None,
             rate_limit: None,
             compiled: None,
@@ -240,7 +344,6 @@ impl Config {
             if !r.path.starts_with('/') {
                 return Err(format!("route path must start with '/': {}", r.path));
             }
-            check_status("route status", r.status)?;
             if let Some(c) = &r.capacity {
                 check_status("route capacity.reject_status", c.reject_status)?;
             }
@@ -258,18 +361,43 @@ impl Config {
                 check_errors(e)?;
             }
             let params: Vec<&str> = r.path.split('/').filter_map(|s| s.strip_prefix(':')).collect();
-            let body = Template::compile(&r.body, &params).map_err(|e| format!("route {} body: {e}", r.path))?;
-            let mut headers = Vec::new();
-            for (k, v) in &r.headers {
-                let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| format!("bad header name: {k}"))?;
-                let t = Template::compile(v, &params).map_err(|e| format!("route {} header {k}: {e}", r.path))?;
-                if t.is_static() {
-                    HeaderValue::from_str(v).map_err(|_| format!("bad header value for {k}"))?;
+            let echo: Vec<HeaderName> = r
+                .echo_headers
+                .iter()
+                .map(|h| HeaderName::from_bytes(h.as_bytes()).map_err(|_| format!("bad echo_headers name: {h}")))
+                .collect::<Result<_, _>>()?;
+            let what = format!("route {}", r.path);
+            let spec = ResponseSpec {
+                status: r.status,
+                content_type: &r.content_type,
+                headers: &r.headers,
+                body: &r.body,
+                latency: None,
+            };
+            let default = compile_response(&what, &params, &echo, spec)?;
+            let (mut conditional, mut weighted) = (Vec::new(), Vec::new());
+            for (i, v) in r.responses.iter().enumerate() {
+                let what = format!("route {} responses[{i}]", r.path);
+                let mut headers = r.headers.clone();
+                headers.extend(v.headers.clone());
+                let spec = ResponseSpec {
+                    status: v.status.unwrap_or(r.status),
+                    content_type: v.content_type.as_deref().unwrap_or(&r.content_type),
+                    headers: &headers,
+                    body: v.body.as_deref().unwrap_or(&r.body),
+                    latency: v.latency.as_ref(),
+                };
+                let compiled = compile_response(&what, &params, &echo, spec)?;
+                match (&v.when, v.weight) {
+                    (Some(when), None) => conditional
+                        .push((matching::compile(when, &params).map_err(|e| format!("{what}: {e}"))?, compiled)),
+                    (None, Some(w)) if w > 0.0 && w.is_finite() => weighted.push((w, compiled)),
+                    (None, Some(w)) => return Err(format!("{what}: weight must be a positive number, got {w}")),
+                    (Some(_), Some(_)) => return Err(format!("{what}: use either 'when' or 'weight', not both")),
+                    (None, None) => return Err(format!("{what}: needs 'when' or 'weight'")),
                 }
-                headers.push((name, t));
             }
-            let escape = if r.content_type.to_ascii_lowercase().contains("json") { Escape::Json } else { Escape::None };
-            r.compiled = Some(Arc::new(CompiledRoute { body, escape, headers }));
+            r.compiled = Some(Arc::new(CompiledRoute { default, conditional, weighted }));
         }
         self.load_curve.sort_by_key(|s| s.above_inflight);
         Ok(self)
@@ -344,7 +472,24 @@ mod tests {
             ("latency: { dist: fixed, ms: -1 }", "invalid latency"),
             ("latency: { dist: normal, mean_ms: 5, stddev_ms: -1 }", "invalid latency"),
             ("routes: [{ path: nope }]", "must start with '/'"),
-            ("routes: [{ path: /a, status: 99 }]", "route status"),
+            ("routes: [{ path: /a, status: 99 }]", "route /a status is not a valid HTTP status"),
+            ("routes: [{ path: /a, responses: [{ status: 201 }] }]", "needs 'when' or 'weight'"),
+            ("routes: [{ path: /a, responses: [{ weight: 1, when: { method: GET } }] }]", "not both"),
+            ("routes: [{ path: /a, responses: [{ weight: 0 }] }]", "positive number"),
+            ("routes: [{ path: /a, responses: [{ weight: 1, status: 42 }] }]", "responses[0] status"),
+            ("routes: [{ path: /a, responses: [{ weight: 1, body: '{{nope}}' }] }]", "responses[0] body"),
+            ("routes: [{ path: /a, responses: [{ when: {}, status: 201 }] }]", "at least one condition"),
+            ("routes: [{ path: /a, responses: [{ when: { body.x: { between: 1 } } }] }]", "unknown matcher"),
+            ("routes: [{ path: /a, responses: [{ when: { body.x: { gt: abc } } }] }]", "needs a number"),
+            ("routes: [{ path: /a, responses: [{ when: { body.x: { in: [] } } }] }]", "list of 1 to"),
+            ("routes: [{ path: /a, responses: [{ when: { body.x: [1, 2] } }] }]", "use { in: [...] }"),
+            ("routes: [{ path: /a, responses: [{ when: { body.x: { matches: '(' } } }] }]", "bad regular expression"),
+            ("routes: [{ path: /a, responses: [{ when: { body.x: { matches: 5 } } }] }]", "quoted regular expression"),
+            ("routes: [{ path: /a, responses: [{ when: { body.x: { exists: 1 } } }] }]", "true or false"),
+            ("routes: [{ path: /a, responses: [{ when: { uuid: x } }] }]", "is a generator"),
+            ("routes: [{ path: /a, responses: [{ when: { path.id: x } }] }]", "no ':id' segment"),
+            ("routes: [{ path: /a, responses: [{ weight: 1, content_type: \"a\\nb\" }] }]", "bad content_type"),
+            ("routes: [{ path: /a, echo_headers: ['bad name'] }]", "bad echo_headers name"),
             ("routes: [{ path: /a, latency: { dist: fixed, ms: -5 } }]", "invalid latency"),
             ("routes: [{ path: /a, errors: { error_rate: 2 } }]", "error_rate"),
             ("routes: [{ path: /a, headers: { 'bad name': x } }]", "bad header name"),
@@ -368,7 +513,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.load_curve.iter().map(|s| s.above_inflight).collect::<Vec<_>>(), [5, 50]);
-        let modes: Vec<_> = c.routes.iter().map(|r| r.compiled.as_ref().unwrap().escape).collect();
+        let modes: Vec<_> = c.routes.iter().map(|r| r.compiled.as_ref().unwrap().default.escape).collect();
         assert_eq!(modes, [Escape::Json, Escape::None, Escape::Json]);
     }
 
@@ -376,7 +521,7 @@ mod tests {
     fn compiles_templated_headers() {
         let c = from_yaml("routes: [{ path: /a, headers: { X-Id: '{{uuid}}', X-Static: fixed } }]").unwrap();
         let compiled = c.routes[0].compiled.as_ref().unwrap();
-        assert_eq!(compiled.headers.len(), 2);
+        assert_eq!(compiled.default.headers.len(), 2);
     }
 
     #[test]

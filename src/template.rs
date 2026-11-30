@@ -252,6 +252,25 @@ fn parse_literal(a: &str) -> Result<Value, String> {
     }
 }
 
+/// A request value used outside a template, e.g. in a `when` condition: `body.amount`,
+/// `header.x-tenant`, `query.page`, `path.id`, `method`. Generators are not allowed.
+#[derive(Debug, Clone)]
+pub struct Selector(Source);
+
+impl Selector {
+    pub fn compile(s: &str, path_params: &[&str]) -> Result<Self, String> {
+        match parse_source(s.trim(), path_params)? {
+            Source::Gen(_) => Err(format!("'{s}' is a generator; conditions can only read the request")),
+            src => Ok(Self(src)),
+        }
+    }
+
+    /// The value, or None when it is missing or null.
+    pub fn eval(&self, ctx: &Ctx) -> Option<Value> {
+        self.0.eval(ctx).filter(|v| !v.is_null())
+    }
+}
+
 // ---------- rendering ----------
 
 /// The request a template is rendered against. Body and query are parsed lazily, once.

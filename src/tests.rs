@@ -441,3 +441,118 @@ async fn route_limits_in_stats_and_metrics() {
     assert!(m.contains("chokepoint_requests_total{outcome=\"rejected_route_rate_limit\"} 0"));
     first.await.unwrap();
 }
+
+// ---------- response variants ----------
+
+const VARIANTS: &str = r#"
+latency: { dist: fixed, ms: 100 }
+errors: { error_rate: 0 }
+routes:
+  - method: POST
+    path: /pay/:id
+    status: 201
+    headers: { X-Base: base, X-Kind: default }
+    echo_headers: [x-request-id, x-correlation-id]
+    body: '{"status":"APPROVED","id":"{{path.id}}"}'
+    responses:
+      - when: { body.amount: { gt: 10000 } }
+        status: 402
+        headers: { X-Kind: limit }
+        body: '{"error":"limit exceeded","amount":{{body.amount | json}}}'
+        latency: { dist: fixed, ms: 5 }
+      - when: { header.x-tenant: blocked, body.amount: { exists: true } }
+        status: 403
+      - when: { path.id: { matches: '^test-' }, query.mode: { in: [a, b] } }
+        body: '{"status":"TEST"}'
+"#;
+
+#[tokio::test(start_paused = true)]
+async fn first_matching_variant_wins_and_inherits_from_the_route() {
+    let st = state(VARIANTS);
+    let t = Instant::now();
+    let r = call(&st, "POST", "/pay/1", &[("x-tenant", "blocked")], r#"{"amount":"20000"}"#).await;
+    assert_eq!(r.status, StatusCode::PAYMENT_REQUIRED, "string \"20000\" compares as a number; first match wins");
+    assert_eq!(r.json(), serde_json::json!({"error":"limit exceeded","amount":"20000"}));
+    assert_eq!((r.headers["x-kind"].to_str().unwrap(), r.headers["x-base"].to_str().unwrap()), ("limit", "base"));
+    assert_eq!(t.elapsed(), Duration::from_millis(5), "variant latency is used");
+
+    let r = call(&st, "POST", "/pay/1", &[("x-tenant", "blocked")], r#"{"amount":5}"#).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["status"], "APPROVED", "body inherited from the route");
+
+    let r = call(&st, "POST", "/pay/1", &[("x-tenant", "blocked")], "{}").await;
+    assert_eq!(r.status, StatusCode::CREATED, "all conditions must hold");
+
+    let r = call(&st, "POST", "/pay/test-9?mode=b", &[], "").await;
+    assert_eq!((r.status, r.json()["status"].as_str()), (StatusCode::CREATED, Some("TEST")));
+    let r = call(&st, "POST", "/pay/test-9?mode=c", &[], "").await;
+    assert_eq!(r.json()["status"], "APPROVED");
+
+    let t = Instant::now();
+    let r = call(&st, "POST", "/pay/7", &[("x-request-id", "r-1")], "").await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(r.json(), serde_json::json!({"status":"APPROVED","id":"7"}));
+    assert_eq!(r.headers["x-kind"], "default");
+    assert_eq!(r.headers["x-request-id"], "r-1", "echoed");
+    assert!(!r.headers.contains_key("x-correlation-id"), "only echoed when present");
+    assert_eq!(t.elapsed(), Duration::from_millis(100));
+}
+
+#[tokio::test(start_paused = true)]
+async fn weighted_variants_follow_their_weights() {
+    let st = state(
+        "latency: { dist: none }
+errors: { error_rate: 0 }
+routes:
+  - path: /w
+    responses:
+      - { when: { query.force: yes }, status: 418 }
+      - { weight: 9, status: 200 }
+      - { weight: 1, status: 404 }",
+    );
+    let mut not_found = 0;
+    for _ in 0..2000 {
+        match get(&st, "/w").await.status {
+            StatusCode::NOT_FOUND => not_found += 1,
+            StatusCode::OK => {}
+            other => panic!("unexpected {other}"),
+        }
+    }
+    assert!((120..=280).contains(&not_found), "about 10% expected, got {not_found}/2000");
+    assert_eq!(get(&st, "/w?force=yes").await.status, StatusCode::IM_A_TEAPOT, "conditions come before weights");
+}
+
+#[test]
+fn matchers() {
+    use crate::matching;
+    let cases: &[(&str, &str, bool)] = &[
+        (r#"{"n": 5}"#, "body.n: 5", true),
+        (r#"{"n": 5}"#, "body.n: '5'", true),
+        (r#"{"n": "5.0"}"#, "body.n: 5", true),
+        (r#"{"b": true}"#, "body.b: 'true'", true),
+        (r#"{"n": 5}"#, "body.n: { ne: 5 }", false),
+        (r#"{}"#, "body.n: { ne: 5 }", true),
+        (r#"{"n": 5}"#, "body.n: { gte: 5, lt: 6 }", true),
+        (r#"{"n": 5}"#, "body.n: { lte: 4 }", false),
+        (r#"{"n": "abc"}"#, "body.n: { gt: 1 }", false),
+        (r#"{}"#, "body.n: { gt: 1 }", false),
+        (r#"{"s": "b"}"#, "body.s: { in: [a, b] }", true),
+        (r#"{"s": "c"}"#, "body.s: { not_in: [a, b] }", true),
+        (r#"{}"#, "body.s: { not_in: [a] }", true),
+        (r#"{"s": "hello world"}"#, "body.s: { contains: world }", true),
+        (r#"{"tags": ["x", 2]}"#, "body.tags: { contains: 2 }", true),
+        (r#"{"tags": ["x"]}"#, "body.tags: { contains: y }", false),
+        (r#"{"o": {"a": 1}}"#, "body.o: { contains: a }", false),
+        (r#"{"e": "a@example.com"}"#, "body.e: { matches: '@example\\.com$' }", true),
+        (r#"{"e": null}"#, "body.e: { exists: false }", true),
+        (r#"{"e": 1}"#, "body.e: { exists: true }", true),
+        (r#"{"o": {"a": 1}}"#, "body.o: { eq: { a: 1 } }", true),
+    ];
+    for (body, when, expected) in cases {
+        let map: serde_json::Map<String, serde_json::Value> = serde_yaml::from_str(when).unwrap();
+        let conds = matching::compile(&map, &[]).unwrap();
+        let headers = HeaderMap::new();
+        let ctx = template::Ctx::new("POST", "/", None, &[], &headers, body.as_bytes());
+        assert_eq!(matching::all_match(&conds, &ctx), *expected, "{when} on {body}");
+    }
+}

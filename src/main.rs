@@ -1,5 +1,6 @@
 mod config;
 mod generators;
+mod matching;
 mod sim;
 mod template;
 #[cfg(test)]
@@ -138,8 +139,16 @@ async fn handle(State(st): St, method: Method, uri: Uri, headers: HeaderMap, bod
     };
     m.queue_wait.observe(arrived.elapsed());
 
+    let Some(compiled) = &route.compiled else {
+        return json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"route was not compiled"}"#);
+    };
+    // Pick the response now: a variant may have its own latency. The context is dropped
+    // before waiting (it is not Sync) and built again to render.
+    let chosen =
+        compiled.select(&template::Ctx::new(method.as_str(), uri.path(), uri.query(), &params, &headers, &body));
+
     let errors = route.errors.as_ref().unwrap_or(&cfg.errors);
-    let latency = route.latency.as_ref().unwrap_or(&cfg.latency);
+    let latency = chosen.latency.as_ref().or(route.latency.as_ref()).unwrap_or(&cfg.latency);
     let delay_ms = sim::sample_ms(latency) + sim::load_extra_ms(&cfg.load_curve, in_flight);
     let roll: f64 = rand::random();
 
@@ -158,7 +167,7 @@ async fn handle(State(st): St, method: Method, uri: Uri, headers: HeaderMap, bod
     } else {
         m.ok.fetch_add(1, SeqCst);
         let ctx = template::Ctx::new(method.as_str(), uri.path(), uri.query(), &params, &headers, &body);
-        build_response(route, &ctx)
+        build_response(chosen, &ctx)
     };
     m.latency.observe(arrived.elapsed());
     resp
@@ -193,19 +202,21 @@ fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Option<(
     None
 }
 
-fn build_response(route: &Route, ctx: &template::Ctx) -> Response {
-    let Some(c) = &route.compiled else {
-        return json(StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"route was not compiled"}"#);
-    };
-    let mut b = Response::builder().status(status(route.status)).header(header::CONTENT_TYPE, &route.content_type);
-    for (name, t) in &c.headers {
+fn build_response(resp: &config::CompiledResponse, ctx: &template::Ctx) -> Response {
+    let mut b = Response::builder().status(status(resp.status)).header(header::CONTENT_TYPE, &resp.content_type);
+    for name in &resp.echo_headers {
+        if let Some(v) = ctx.headers.get(name) {
+            b = b.header(name, v);
+        }
+    }
+    for (name, t) in &resp.headers {
         // A value with control characters (e.g. CR/LF from the request) is invalid and skipped,
         // so request data can never add headers of its own.
         if let Ok(v) = HeaderValue::from_str(&t.render(ctx, template::Escape::None)) {
             b = b.header(name, v);
         }
     }
-    b.body(Body::from(c.body.render(ctx, c.escape)))
+    b.body(Body::from(resp.body.render(ctx, resp.escape)))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
