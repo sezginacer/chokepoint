@@ -2,7 +2,7 @@
 
 use crate::AppState;
 use crate::config::{Abandoned, Route};
-use crate::metrics::{Metrics, Outcome};
+use crate::metrics::{Metrics, NetFault, Outcome};
 use crate::response::CompiledResponse;
 use crate::sim::GateError;
 use crate::{network, sim, template};
@@ -10,8 +10,8 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -22,17 +22,33 @@ pub async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // Counts the request's outcome once, and writes its log line when it ends. A request
+    // dropped before an outcome (the client went away) is counted as `client_gone`.
+    let log = st.cfg.load().log_requests.then(|| LogLine::new(&method, &uri));
+    let tally = Tally::new(&st.metrics, log);
+    let resp = serve(&st, &method, &uri, &headers, &body, &tally).await;
+    tally.note(|l| l.status = Some(resp.status().as_u16()));
+    resp
+}
+
+async fn serve(
+    st: &Arc<AppState>,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: &Bytes,
+    tally: &Tally<'_>,
+) -> Response {
     let arrived = Instant::now();
     let cfg = st.cfg.load_full();
     let m = &st.metrics;
-    // Counts the request's outcome once; a request dropped before that (client gone) is
-    // counted as `client_gone`.
-    let tally = Tally::new(m);
 
-    let Some((route, params)) = match_route(&cfg.routes, &method, uri.path()) else {
+    let Some((route, params)) = match_route(&cfg.routes, method, uri.path()) else {
         tally.count(Outcome::NotFound);
         return error(StatusCode::NOT_FOUND, "no route configured for this path");
     };
+
+    tally.note(|l| l.route = Some(route.key()));
 
     // Route limits first, then the service-wide ones: a route's own pool sits inside the service.
     let rs = route.state.clone();
@@ -51,7 +67,7 @@ pub async fn handle(
         None => None,
         Some(cap) => match rs.gate.acquire(cap, || rs.max_concurrency.load(SeqCst)).await {
             Ok((p, _)) => Some(p),
-            Err(e) => return reject(&tally, Scope::Route, e, cap.reject_status),
+            Err(e) => return reject(tally, Scope::Route, e, cap.reject_status),
         },
     };
     // The load balancer picks a pod; the request then waits in that pod's queue.
@@ -59,6 +75,7 @@ pub async fn handle(
     let pod_index = sim::pick_pod(cfg.pods.balancer, &pods, &st.next_pod);
     let pod = &pods[pod_index];
     pod.requests.fetch_add(1, SeqCst);
+    tally.note(|l| l.pod = (pods.len() > 1).then_some(pod_index));
     let pod_override = cfg.pods.override_for(pod_index);
     let pod_capacity = cfg.pods.capacity(pod_index, &cfg.capacity);
     let live_max = || {
@@ -67,17 +84,19 @@ pub async fn handle(
     };
     let (pod_permit, in_flight) = match pod.gate.acquire(pod_capacity, live_max).await {
         Ok(p) => p,
-        Err(e) => return reject(&tally, Scope::Service, e, pod_capacity.reject_status),
+        Err(e) => return reject(tally, Scope::Service, e, pod_capacity.reject_status),
     };
     m.queue_wait.observe(arrived.elapsed());
+    tally.note(|l| l.queue_ms = Some(arrived.elapsed().as_secs_f64() * 1000.0));
 
     let Some(compiled) = &route.compiled else {
         tally.forget();
         return error(StatusCode::INTERNAL_SERVER_ERROR, "route was not compiled");
     };
     // Pick the response now: a variant may have its own latency.
-    let ctx = template::Ctx::new(method.as_str(), uri.path(), uri.query(), &params, &headers, &body);
+    let ctx = template::Ctx::new(method.as_str(), uri.path(), uri.query(), &params, headers, body);
     let chosen = compiled.select(&ctx);
+    tally.note(|l| l.response = Some(chosen.label.clone()));
 
     // A pod override wins: a sick pod is slow or faulty for every route it serves.
     let errors = pod_override.and_then(|o| o.errors.as_ref()).or(route.errors.as_ref()).unwrap_or(&cfg.errors);
@@ -120,7 +139,9 @@ pub async fn handle(
         build_response(chosen, &ctx)
     };
     m.latency.observe(arrived.elapsed());
-    network::shape(resp, net, m).await
+    let (resp, fault) = network::shape(resp, net, m).await;
+    tally.note(|l| l.fault = fault.map(NetFault::name));
+    resp
 }
 
 pub fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Option<(&'a Route, Vec<(String, String)>)> {
@@ -200,21 +221,24 @@ fn reject(tally: &Tally, scope: Scope, e: GateError, code: u16) -> Response {
     error(status(code), msg)
 }
 
-/// Counts one outcome per request. If the request is dropped before an outcome was
-/// counted, the client went away: it is counted as `client_gone`.
+/// Counts one outcome per request, and writes the request's log line when it ends. If
+/// the request is dropped before an outcome was counted, the client went away: it is
+/// counted (and logged) as `client_gone`.
 struct Tally<'a> {
     metrics: &'a Metrics,
     counted: AtomicBool,
+    log: Option<Mutex<LogLine>>,
 }
 
 impl<'a> Tally<'a> {
-    fn new(metrics: &'a Metrics) -> Self {
-        Self { metrics, counted: AtomicBool::new(false) }
+    fn new(metrics: &'a Metrics, log: Option<LogLine>) -> Self {
+        Self { metrics, counted: AtomicBool::new(false), log: log.map(Mutex::new) }
     }
 
     fn count(&self, o: Outcome) {
         if !self.counted.swap(true, SeqCst) {
             self.metrics.count(o);
+            self.note(|l| l.outcome = o.name());
         }
     }
 
@@ -222,11 +246,75 @@ impl<'a> Tally<'a> {
     fn forget(&self) {
         self.counted.store(true, SeqCst);
     }
+
+    /// Records a detail for the log line; does nothing when logging is off.
+    fn note(&self, f: impl FnOnce(&mut LogLine)) {
+        if let Some(l) = &self.log {
+            f(&mut l.lock().unwrap());
+        }
+    }
 }
 
 impl Drop for Tally<'_> {
     fn drop(&mut self) {
         self.count(Outcome::ClientGone);
+        if let Some(l) = &self.log {
+            println!("{}", l.lock().unwrap().format());
+        }
+    }
+}
+
+/// What the request log says about one request.
+pub struct LogLine {
+    at_ms: i64,
+    started: Instant,
+    method: String,
+    target: String,
+    route: Option<String>,
+    pod: Option<usize>,
+    response: Option<String>,
+    outcome: &'static str,
+    status: Option<u16>,
+    queue_ms: Option<f64>,
+    fault: Option<&'static str>,
+}
+
+impl LogLine {
+    fn new(method: &Method, uri: &Uri) -> Self {
+        let at_ms =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        Self {
+            at_ms,
+            started: Instant::now(),
+            method: method.to_string(),
+            target: uri.path_and_query().map_or_else(|| uri.path().to_string(), |p| p.to_string()),
+            route: None,
+            pod: None,
+            response: None,
+            outcome: "-",
+            status: None,
+            queue_ms: None,
+            fault: None,
+        }
+    }
+
+    /// One line, `key=value` after the method and target; `-` for what does not apply.
+    fn format(&self) -> String {
+        let dash = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+        format!(
+            "{} {} {} route={} pod={} response={} outcome={} status={} queue_ms={} total_ms={:.1} fault={}",
+            crate::generators::iso_utc(self.at_ms),
+            self.method,
+            self.target,
+            dash(self.route.as_ref().map(|r| format!("{r:?}"))),
+            dash(self.pod.map(|p| p.to_string())),
+            dash(self.response.clone()),
+            self.outcome,
+            dash(self.status.map(|s| s.to_string())),
+            dash(self.queue_ms.map(|q| format!("{q:.1}"))),
+            self.started.elapsed().as_secs_f64() * 1000.0,
+            self.fault.unwrap_or("-"),
+        )
     }
 }
 
@@ -238,4 +326,38 @@ pub fn error(code: StatusCode, msg: &str) -> Response {
 /// A JSON body given as text, e.g. a configured `error_body`.
 fn raw_json(code: StatusCode, body: &str) -> Response {
     (code, [(header::CONTENT_TYPE, "application/json")], body.to_string()).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_line_format() {
+        let uri: Uri = "/v1/orders/42?expand=items".parse().unwrap();
+        let mut l = LogLine::new(&Method::POST, &uri);
+        l.at_ms = 0;
+        let empty = l.format();
+        assert!(
+            empty.starts_with(
+                "1970-01-01T00:00:00.000Z POST /v1/orders/42?expand=items route=- pod=- response=- outcome=- status=- queue_ms=- total_ms="
+            ),
+            "{empty}"
+        );
+        assert!(empty.ends_with(" fault=-"), "{empty}");
+
+        l.route = Some("POST /v1/orders/:id".into());
+        l.pod = Some(1);
+        l.response = Some("responses[0]".into());
+        l.outcome = Outcome::Ok.name();
+        l.status = Some(402);
+        l.queue_ms = Some(3.04);
+        l.fault = Some("truncated");
+        let full = l.format();
+        assert!(
+            full.contains(r#"route="POST /v1/orders/:id" pod=1 response=responses[0] outcome=ok status=402 queue_ms=3.0 total_ms="#),
+            "{full}"
+        );
+        assert!(full.ends_with(" fault=truncated"), "{full}");
+    }
 }

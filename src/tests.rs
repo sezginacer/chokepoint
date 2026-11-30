@@ -973,3 +973,15 @@ async fn pods_in_stats_and_metrics() {
     let single = state("routes: [{ path: /a }]");
     assert!(!get(&single, "/metrics").await.body.contains("chokepoint_pod_"), "no per-pod series for one pod");
 }
+
+#[tokio::test(start_paused = true)]
+async fn request_log_does_not_change_responses() {
+    let st = state(
+        "log_requests: true\nlatency: { dist: none }\nerrors: { error_rate: 0 }\nroutes: [{ path: /a/:id, body: '{\"id\":\"{{path.id}}\"}' }]",
+    );
+    let r = get(&st, "/a/7?x=1").await;
+    assert_eq!((r.status, r.json()["id"].as_str()), (StatusCode::OK, Some("7")));
+    assert_eq!(get(&st, "/missing").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(counter(&st, "ok"), 1);
+    assert_eq!(counter(&st, "not_found"), 1);
+}

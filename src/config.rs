@@ -27,6 +27,8 @@ pub struct Config {
     pub pods: Pods,
     /// What a worker does when its client disconnects: stop at once, or finish the work.
     pub abandoned_requests: Abandoned,
+    /// Print one line per request to stdout: route, pod, response, outcome, timings.
+    pub log_requests: bool,
     pub routes: Vec<Route>,
     /// Config changes applied at set times after the timeline starts.
     pub timeline: Timeline,
@@ -44,6 +46,7 @@ impl Default for Config {
             network: Network::default(),
             pods: Pods::default(),
             abandoned_requests: Abandoned::Cancel,
+            log_requests: false,
             routes: vec![],
             timeline: Timeline::default(),
         }
