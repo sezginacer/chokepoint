@@ -7,6 +7,19 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+### Added
+- `pods`: the service as several pods behind a `round_robin`, `random` or
+  `least_connections` balancer, each with its own slots and queue; per-pod overrides for
+  latency, errors, network faults and capacity; per-pod metrics.
+- `abandoned_requests: finish` keeps a request's work and slot after its client
+  disconnects, as most real servers do. Such requests are counted as `client_gone`.
+- `examples/retry-storm`: a slowdown with naive and tuned retries, with charts.
+- Benchmarks in `bench/` and a Performance section in the README.
+- A comparison with WireMock, Toxiproxy and Mountebank in the README.
+
+### Changed
+- `capacity` applies per pod when `pods.count` is above 1.
+
 ## [0.1.1] - 2026-11-30
 
 ### Changed
