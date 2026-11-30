@@ -176,29 +176,33 @@ The generated config is validated before it is written. Recursive schemas stop a
 ## ⚙️ How it works
 
 ```mermaid
-flowchart LR
+flowchart TD
     A([request]) --> R{route<br>matches?}
     R -- no --> N404[404]
-    R -- yes --> L{under the<br>rate limit?}
+    R -- yes --> L{within<br>rate limits?}
     L -- no --> N429[429 + Retry-After]
-    L -- yes --> S{free<br>slot?}
-    S -- yes --> V
-    S -- no --> Q{room in<br>the queue?}
+    L -- yes --> S
+
+    subgraph P [slot: route pool, then service pool]
+        S{free<br>slot?} -- no --> Q{room in<br>queue?}
+        Q -- yes --> W[wait]
+    end
+
     Q -- no --> N503a[503 queue full]
-    Q -- yes --> W[wait for a slot]
     W -- timed out --> N503b[503 queue timeout]
-    W -- got one --> V[pick response:<br>matching variant,<br>weighted variant<br>or route default]
-    V --> D[delay = latency sample<br>+ load curve penalty]
-    D --> F{fault<br>roll}
-    F -- hang --> H[hold slot for hang_ms<br>then 504]
-    F -- error --> E[error_status]
-    F -- ok --> OK[render response]
-    E --> NF
-    OK --> NF{network<br>fault?}
-    NF -- reset --> X1[close, send nothing]
-    NF -- truncate --> X2[headers + half body,<br>then close]
-    NF -- no --> X3[send, throttled if<br>bytes_per_sec is set]
+    S -- yes --> V[pick response<br>or variant]
+    W -- got a slot --> V
+    V --> F{fault<br>roll}
+    F -- hang --> H[hold slot for hang_ms,<br>then 504]
+    F -- error / ok --> D[latency +<br>load curve]
+    D --> OUT[response,<br>or error_status]
+    OUT --> NF{network<br>fault?}
+    NF -- reset --> X1[close,<br>nothing sent]
+    NF -- truncate --> X2[half the body,<br>then close]
+    NF -- none --> X3[send, throttled<br>if bytes_per_sec]
 ```
+
+Rate limits and slots are checked twice when a route sets its own: first the route's, then the service's. The response is [picked](#-response-variants) before the wait, since a variant can have its own latency. A hang replaces the latency rather than adding to it.
 
 > [!NOTE]
 > Limited slots are what make chokepoint behave like a real bottleneck. Once the load exceeds capacity, requests queue and latency grows without any extra configuration. `load_curve` adds the slowdown a real service shows **before** it saturates, such as CPU contention or lock waits.
