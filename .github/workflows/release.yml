@@ -38,16 +38,18 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     needs: check-version
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           # Linux binaries are static (musl), so they run on any distribution.
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, cross: true }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, cross: true }
-          - { target: x86_64-apple-darwin, os: macos-latest, cross: false }
-          - { target: aarch64-apple-darwin, os: macos-latest, cross: false }
+          - { target: x86_64-unknown-linux-musl, builder: cross }
+          - { target: aarch64-unknown-linux-musl, builder: cross }
+          # macOS binaries are cross-compiled on Linux with Zig as the linker: hosted macOS
+          # runners often wait in a queue for many minutes, and chokepoint is pure Rust.
+          - { target: x86_64-apple-darwin, builder: zigbuild }
+          - { target: aarch64-apple-darwin, builder: zigbuild }
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -56,14 +58,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - if: matrix.cross
+      - if: matrix.builder == 'cross'
         uses: taiki-e/install-action@cross
+      - if: matrix.builder == 'zigbuild'
+        uses: mlugg/setup-zig@v2
+      - if: matrix.builder == 'zigbuild'
+        uses: taiki-e/install-action@cargo-zigbuild
       - uses: taiki-e/install-action@cargo-about
       - name: Third-party licenses
         # Fails if a dependency's license is not accepted in about.toml.
         run: cargo about generate --fail about.hbs > THIRD_PARTY_LICENSES.txt
       - name: Build
-        run: ${{ matrix.cross && 'cross' || 'cargo' }} build --release --locked --target ${{ matrix.target }}
+        run: ${{ matrix.builder == 'cross' && 'cross build' || 'cargo zigbuild' }} --release --locked --target ${{ matrix.target }}
       - name: Package
         id: pkg
         shell: bash
@@ -75,13 +81,23 @@ jobs:
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           echo "name=$name" >> "$GITHUB_OUTPUT"
-      - name: Smoke test
-        # Only where the runner can run the binary itself (macos-latest is Apple Silicon).
-        if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-apple-darwin'
+      - name: Check the binary's format
         shell: bash
         run: |
           bin="dist/${{ steps.pkg.outputs.name }}/chokepoint"
-          file "$bin"
+          info=$(file "$bin"); echo "$info"
+          case "${{ matrix.target }}" in
+            x86_64-apple-darwin)  echo "$info" | grep -q 'Mach-O 64-bit.*x86_64' ;;
+            aarch64-apple-darwin) echo "$info" | grep -q 'Mach-O 64-bit.*arm64' ;;
+            x86_64-unknown-linux-musl) echo "$info" | grep -q 'ELF 64-bit.*x86-64.*static' ;;
+            aarch64-unknown-linux-musl) echo "$info" | grep -q 'ELF 64-bit.*aarch64.*static' ;;
+          esac
+      - name: Smoke test
+        # Only the binary the runner can run itself; macOS builds are run by hand after a release.
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          bin="dist/${{ steps.pkg.outputs.name }}/chokepoint"
           "$bin" --help | head -1
           "$bin" import examples/orders-api-swagger2.yaml > /dev/null
       - uses: actions/upload-artifact@v7
