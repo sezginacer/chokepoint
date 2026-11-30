@@ -1,6 +1,7 @@
 mod config;
 mod generators;
 mod matching;
+mod network;
 mod sim;
 mod template;
 #[cfg(test)]
@@ -189,7 +190,7 @@ async fn handle(State(st): St, method: Method, uri: Uri, headers: HeaderMap, bod
         build_response(chosen, &ctx)
     };
     m.latency.observe(arrived.elapsed());
-    resp
+    network::shape(resp, route.network.as_ref().unwrap_or(&cfg.network), m).await
 }
 
 fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Option<(&'a Route, Vec<(String, String)>)> {
@@ -336,6 +337,7 @@ async fn stats(State(st): St) -> Response {
         "in_flight": st.gate.in_flight.load(SeqCst),
         "queued": st.gate.queued.load(SeqCst),
         "requests": counters,
+        "network_faults": st.metrics.network_counters().iter().map(|(k, v)| (k.to_string(), serde_json::Value::from(*v))).collect::<serde_json::Map<_, _>>(),
         "routes": routes,
     }))
     .into_response()

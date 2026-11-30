@@ -220,6 +220,10 @@ pub struct Metrics {
     pub rejected_route_queue_timeout: AtomicU64,
     pub rejected_route_rate_limit: AtomicU64,
     pub not_found: AtomicU64,
+    /// Network faults; these responses are also counted under their outcome above.
+    pub network_reset: AtomicU64,
+    pub network_truncated: AtomicU64,
+    pub network_throttled: AtomicU64,
     /// Time from arrival to response, for requests that got a slot.
     pub latency: Histogram,
     /// Time spent waiting for a slot.
@@ -239,6 +243,14 @@ impl Metrics {
             ("rejected_route_queue_timeout", self.rejected_route_queue_timeout.load(SeqCst)),
             ("rejected_route_rate_limit", self.rejected_route_rate_limit.load(SeqCst)),
             ("not_found", self.not_found.load(SeqCst)),
+        ]
+    }
+
+    pub fn network_counters(&self) -> [(&'static str, u64); 3] {
+        [
+            ("reset", self.network_reset.load(SeqCst)),
+            ("truncated", self.network_truncated.load(SeqCst)),
+            ("throttled", self.network_throttled.load(SeqCst)),
         ]
     }
 
@@ -285,6 +297,13 @@ impl Metrics {
                     let _ = writeln!(out, "{name}{{route=\"{label}\"}} {}", value(r));
                 }
             }
+        }
+        out.push_str(
+            "# HELP chokepoint_network_faults_total Responses with a network fault, by kind.\n\
+             # TYPE chokepoint_network_faults_total counter\n",
+        );
+        for (k, v) in self.network_counters() {
+            let _ = writeln!(out, "chokepoint_network_faults_total{{kind=\"{k}\"}} {v}");
         }
         self.latency.render(
             "chokepoint_response_seconds",

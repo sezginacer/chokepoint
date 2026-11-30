@@ -632,3 +632,68 @@ async fn timeline_start_needs_steps() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert_eq!(call(&st, "POST", "/__admin/timeline/stop", &[], "").await.status, StatusCode::OK);
 }
+
+// ---------- network faults ----------
+
+/// Like `call`, but keeps a body that fails to arrive, and times the whole transfer.
+async fn call_raw(st: &Arc<AppState>, uri: &str) -> (StatusCode, HeaderMap, Result<Bytes, String>, Duration) {
+    let t = Instant::now();
+    let resp = app(st.clone()).oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let body = to_bytes(resp.into_body(), usize::MAX).await.map_err(|e| e.to_string());
+    (status, headers, body, t.elapsed())
+}
+
+const NETWORK: &str = r#"
+latency: { dist: none }
+errors: { error_rate: 0 }
+network: { reset_rate: 1 }
+routes:
+  - { path: /reset }
+  - { path: /cut, body: '0123456789', content_type: text/plain, network: { truncate_rate: 1 } }
+  - { path: /slow, body: '{{random.string(1000)}}', content_type: text/plain, network: { bytes_per_sec: 500 } }
+  - { path: /cut-slow, body: '0123456789', network: { truncate_rate: 1, bytes_per_sec: 5 } }
+  - { path: /clean, network: {} }
+"#;
+
+#[tokio::test(start_paused = true)]
+async fn network_reset_sends_nothing() {
+    let st = state(NETWORK);
+    let (_, headers, body, _) = call_raw(&st, "/reset").await;
+    assert!(body.is_err(), "the body fails before any byte");
+    assert!(!headers.contains_key("content-type"), "no response headers either");
+    assert_eq!(st.metrics.network_reset.load(SeqCst), 1);
+    assert_eq!(counter(&st, "ok"), 1, "still counted under its outcome");
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_truncate_announces_full_length_then_fails() {
+    let st = state(NETWORK);
+    let (status, headers, body, _) = call_raw(&st, "/cut").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-length"], "10");
+    assert!(body.is_err());
+    assert_eq!(st.metrics.network_truncated.load(SeqCst), 1);
+
+    let (_, _, body, took) = call_raw(&st, "/cut-slow").await;
+    assert!(body.is_err());
+    assert!(took >= Duration::from_secs(1), "5 bytes at 5 B/s before the cut, took {took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_throttle_limits_body_speed() {
+    let st = state(NETWORK);
+    let (status, headers, body, took) = call_raw(&st, "/slow").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-length"], "1000");
+    assert_eq!(body.unwrap().len(), 1000);
+    assert_eq!(took, Duration::from_secs(2));
+    assert_eq!(st.metrics.network_throttled.load(SeqCst), 1);
+
+    let (_, _, body, took) = call_raw(&st, "/clean").await;
+    assert_eq!((body.unwrap().as_ref(), took), (b"{}".as_ref(), Duration::ZERO), "route override turns faults off");
+
+    let s = get(&st, "/__admin/stats").await.json();
+    assert_eq!(s["network_faults"]["throttled"], 1);
+    assert!(get(&st, "/metrics").await.body.contains("chokepoint_network_faults_total{kind=\"throttled\"} 1"));
+}

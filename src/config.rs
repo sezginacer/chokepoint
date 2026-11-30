@@ -22,6 +22,8 @@ pub struct Config {
     pub latency: Latency,
     /// Default error injection for routes that do not override it.
     pub errors: Errors,
+    /// Default network faults for routes that do not override them.
+    pub network: Network,
     pub routes: Vec<Route>,
     /// Config changes applied at set times after the timeline starts.
     pub timeline: Timeline,
@@ -36,6 +38,7 @@ impl Default for Config {
             load_curve: vec![],
             latency: Latency::default(),
             errors: Errors::default(),
+            network: Network::default(),
             routes: vec![],
             timeline: Timeline::default(),
         }
@@ -215,6 +218,28 @@ impl Default for Errors {
     }
 }
 
+/// Faults in how a response is delivered, rather than in what it says.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Network {
+    /// Share of responses where the connection is closed before anything is sent.
+    pub reset_rate: f64,
+    /// Share of responses where the headers and half of the body are sent, then the
+    /// connection is closed.
+    pub truncate_rate: f64,
+    /// Body speed limit in bytes per second (0 = unlimited). Headers are sent at once.
+    pub bytes_per_sec: u64,
+}
+
+fn check_network(n: &Network) -> Result<(), String> {
+    check_rate("reset_rate", n.reset_rate)?;
+    check_rate("truncate_rate", n.truncate_rate)?;
+    if n.reset_rate + n.truncate_rate > 1.0 {
+        return Err("reset_rate + truncate_rate must not exceed 1".into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Route {
@@ -231,6 +256,7 @@ pub struct Route {
     pub body: String,
     pub latency: Option<Latency>,
     pub errors: Option<Errors>,
+    pub network: Option<Network>,
     /// Request headers copied to the response when present, e.g. [x-request-id].
     pub echo_headers: Vec<String>,
     /// Alternative responses: the first variant whose `when` matches, else one of the
@@ -373,6 +399,7 @@ impl Default for Route {
             body: "{}".into(),
             latency: None,
             errors: None,
+            network: None,
             echo_headers: vec![],
             responses: vec![],
             capacity: None,
@@ -422,6 +449,7 @@ impl Config {
         }
         check_latency(&self.latency)?;
         check_errors(&self.errors)?;
+        check_network(&self.network)?;
         for r in &mut self.routes {
             if !r.path.starts_with('/') {
                 return Err(format!("route path must start with '/': {}", r.path));
@@ -441,6 +469,9 @@ impl Config {
             }
             if let Some(e) = &r.errors {
                 check_errors(e)?;
+            }
+            if let Some(n) = &r.network {
+                check_network(n).map_err(|e| format!("route {} network: {e}", r.path))?;
             }
             let params: Vec<&str> = r.path.split('/').filter_map(|s| s.strip_prefix(':')).collect();
             let echo: Vec<HeaderName> = r
@@ -616,6 +647,10 @@ mod tests {
             ("routes: [{ path: /a, responses: [{ when: { path.id: x } }] }]", "no ':id' segment"),
             ("routes: [{ path: /a, responses: [{ weight: 1, content_type: \"a\\nb\" }] }]", "bad content_type"),
             ("routes: [{ path: /a, echo_headers: ['bad name'] }]", "bad echo_headers name"),
+            ("network: { reset_rate: 2 }", "reset_rate"),
+            ("network: { reset_rate: 0.6, truncate_rate: 0.6 }", "must not exceed 1"),
+            ("network: { bytes_per_sec: -1 }", "invalid type"),
+            ("routes: [{ path: /a, network: { truncate_rate: -1 } }]", "route /a network: truncate_rate"),
             ("routes: [{ path: /a, latency: { dist: fixed, ms: -5 } }]", "invalid latency"),
             ("routes: [{ path: /a, errors: { error_rate: 2 } }]", "error_rate"),
             ("routes: [{ path: /a, headers: { 'bad name': x } }]", "bad header name"),

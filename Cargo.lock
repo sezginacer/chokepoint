@@ -120,6 +120,7 @@ dependencies = [
  "arc-swap",
  "axum",
  "form_urlencoded",
+ "futures-util",
  "percent-encoding",
  "rand",
  "rand_distr",
