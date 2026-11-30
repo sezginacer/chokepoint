@@ -246,7 +246,7 @@ fn uuid_v4(bits: u128) -> String {
 }
 
 /// Unix milliseconds to `YYYY-MM-DDTHH:MM:SS.mmmZ`, without a date library.
-fn iso_utc(ms: i64) -> String {
+pub(crate) fn iso_utc(ms: i64) -> String {
     let (secs, millis) = (ms.div_euclid(1000), ms.rem_euclid(1000));
     let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // civil_from_days, Howard Hinnant's algorithm

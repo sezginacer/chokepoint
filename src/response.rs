@@ -10,6 +10,8 @@ use std::collections::HashMap;
 /// A response ready to render.
 #[derive(Debug)]
 pub struct CompiledResponse {
+    /// Which response this is, for the request log: `default` or `responses[<i>]`.
+    pub label: String,
     pub status: u16,
     pub content_type: String,
     pub escape: Escape,
@@ -84,6 +86,7 @@ fn compile_response(
     let escape = if content_type.to_ascii_lowercase().contains("json") { Escape::Json } else { Escape::None };
     HeaderValue::from_str(content_type).map_err(|_| format!("{what}: bad content_type"))?;
     Ok(CompiledResponse {
+        label: "default".into(),
         status,
         content_type: content_type.to_string(),
         escape,

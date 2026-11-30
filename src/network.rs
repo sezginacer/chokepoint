@@ -18,13 +18,13 @@ fn broken(kind: io::ErrorKind, msg: &'static str) -> io::Error {
     io::Error::new(kind, msg)
 }
 
-/// Applies the network faults in `net` to a finished response.
-pub async fn shape(resp: Response, net: &Network, m: &Metrics) -> Response {
+/// Applies the network faults in `net` to a finished response, and says which one.
+pub async fn shape(resp: Response, net: &Network, m: &Metrics) -> (Response, Option<NetFault>) {
     let roll: f64 = rand::random();
     let reset = roll < net.reset_rate;
     let truncate = !reset && roll < net.reset_rate + net.truncate_rate;
     if !reset && !truncate && net.bytes_per_sec == 0 {
-        return resp;
+        return (resp, None);
     }
 
     if reset {
@@ -32,7 +32,7 @@ pub async fn shape(resp: Response, net: &Network, m: &Metrics) -> Response {
         // without sending a response: the client sees an empty reply.
         m.fault(NetFault::Reset);
         let err = stream::once(async { Err::<Bytes, _>(broken(io::ErrorKind::ConnectionReset, "injected reset")) });
-        return Response::new(Body::from_stream(err));
+        return (Response::new(Body::from_stream(err)), Some(NetFault::Reset));
     }
 
     let (mut parts, body) = resp.into_parts();
@@ -69,7 +69,8 @@ pub async fn shape(resp: Response, net: &Network, m: &Metrics) -> Response {
             None => None,
         }
     });
-    Response::from_parts(parts, Body::from_stream(body))
+    let fault = if truncate { NetFault::Truncated } else { NetFault::Throttled };
+    (Response::from_parts(parts, Body::from_stream(body)), Some(fault))
 }
 
 fn chunk_size(bytes_per_sec: u64) -> usize {
