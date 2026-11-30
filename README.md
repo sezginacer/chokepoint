@@ -14,7 +14,7 @@ but with **capacity, queueing, latency and failures you control**, even mid-test
 ![Prometheus](https://img.shields.io/badge/metrics-Prometheus-e6522c?logo=prometheus&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Why](#-why) · [Quick start](#-quick-start) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Templates](#-response-templates) · [Per-route limits](#-per-route-limits) · [Live changes](#-change-it-while-the-test-runs) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Metrics](#-metrics)
+[Why](#-why) · [Quick start](#-quick-start) · [How it works](#%EF%B8%8F-how-it-works) · [Configuration](#%EF%B8%8F-configuration) · [Templates](#-response-templates) · [Variants](#-response-variants) · [Per-route limits](#-per-route-limits) · [Network faults](#-network-faults) · [Live changes](#-change-it-while-the-test-runs) · [Timeline](#%EF%B8%8F-timeline) · [Measuring impact](#-measuring-the-impact-on-your-app) · [Metrics](#-metrics)
 
 </div>
 
@@ -53,7 +53,7 @@ A token bucket with burst. Excess requests get `429` and `Retry-After`.
 <td valign="top">
 
 **💥 Fault injection**<br>
-Error responses at a chosen rate, and hangs that hold a slot like a stuck worker.
+Error responses, hangs that hold a slot like a stuck worker, and network faults: dropped connections, cut-off bodies, slow transfers.
 
 </td>
 </tr>
@@ -61,7 +61,7 @@ Error responses at a chosen rate, and hangs that hold a slot like a stuck worker
 <td valign="top">
 
 **🔁 Live reconfiguration**<br>
-`PATCH` any setting while the test runs. Requests already waiting in the queue pick up the new limits.
+`PATCH` any setting while the test runs, or schedule changes in a **timeline**. Requests already waiting in the queue pick up the new limits.
 
 </td>
 <td valign="top">
@@ -128,16 +128,22 @@ flowchart LR
     R -- yes --> L{under the<br>rate limit?}
     L -- no --> N429[429 + Retry-After]
     L -- yes --> S{free<br>slot?}
-    S -- yes --> D
+    S -- yes --> V
     S -- no --> Q{room in<br>the queue?}
     Q -- no --> N503a[503 queue full]
     Q -- yes --> W[wait for a slot]
     W -- timed out --> N503b[503 queue timeout]
-    W -- got one --> D[delay = latency sample<br>+ load curve penalty]
+    W -- got one --> V[pick response:<br>matching variant,<br>weighted variant<br>or route default]
+    V --> D[delay = latency sample<br>+ load curve penalty]
     D --> F{fault<br>roll}
     F -- hang --> H[hold slot for hang_ms<br>then 504]
     F -- error --> E[error_status]
-    F -- ok --> OK[route response]
+    F -- ok --> OK[render response]
+    E --> NF
+    OK --> NF{network<br>fault?}
+    NF -- reset --> X1[close, send nothing]
+    NF -- truncate --> X2[headers + half body,<br>then close]
+    NF -- no --> X3[send, throttled if<br>bytes_per_sec is set]
 ```
 
 > [!NOTE]
@@ -185,11 +191,15 @@ routes:
 | `errors` | `error_rate` | `0` | Share answered with `error_status` |
 | | `error_status`, `error_body` | `500`, JSON | The injected error |
 | | `hang_rate`, `hang_ms` | `0`, `60000` | Share that holds a slot for `hang_ms`, then gets `504` |
+| `network` | `reset_rate`, `truncate_rate`, `bytes_per_sec` | `0`, `0`, `0` | [Network faults](#-network-faults) |
+| `timeline` | `autostart`, `steps[]` (`at`, `patch` or `reset`) | `true`, empty | [Scheduled config changes](#%EF%B8%8F-timeline) |
 | `routes[]` | `method` | any | HTTP method, or `*` |
 | | `path` | `/*` | `:name` captures a segment; a trailing `*` matches the rest |
 | | `status`, `content_type` | `200`, `application/json` | The response status and type. A `json` content type turns on JSON escaping in templates |
 | | `headers`, `body` | none, `{}` | [Templates](#-response-templates) |
-| | `latency`, `errors` | global | Per-route overrides |
+| | `echo_headers` | none | Request headers copied to the response when present |
+| | `responses[]` | none | [Variants](#-response-variants): `when` or `weight`, plus any of `status`, `content_type`, `headers`, `body`, `latency` |
+| | `latency`, `errors`, `network` | global | Per-route overrides |
 | | `capacity`, `rate_limit` | none | The route's own limits, checked before the service-wide ones. See [Per-route limits](#-per-route-limits) |
 
 Response bodies and header values are templates; see [Response templates](#-response-templates).
@@ -282,6 +292,52 @@ Numbers and booleans render bare, so put them outside quotes. Strings render esc
 > - A header value that would contain a newline or other control character is dropped, so request data cannot add response headers.
 > - Nothing is executed: there is a fixed list of sources and filters, and body paths are plain lookups with a depth limit.
 
+## 🎭 Response variants
+
+A route can answer differently depending on the request, or vary at random:
+
+```yaml
+- method: POST
+  path: /v1/payments
+  status: 201
+  echo_headers: [x-correlation-id]             # copied back when the request has it
+  body: '{"status":"APPROVED","amount":{{body.amount | json}}}'
+  responses:
+    - when: { body.amount: { gt: 10000 } }
+      status: 402
+      body: '{"error":"LIMIT_EXCEEDED"}'
+    - when: { header.x-test-scenario: decline, method: POST }
+      status: 422
+      headers: { X-Decline-Reason: insufficient_funds }
+    - { weight: 95 }                             # the route's own response, as is
+    - { weight: 5, status: 503, latency: { dist: fixed, ms: 2000 } }
+```
+
+How one is picked:
+
+1. Variants with `when` are tried in order. The first whose conditions **all** hold wins.
+2. Otherwise one of the variants with `weight` is picked, in proportion to the weights. To keep the route's own response in the mix, add a variant with only a weight, as above.
+3. Otherwise the route's own response is used.
+
+A variant takes any field it does not set from the route. Its `headers` are added to the route's headers, replacing those with the same name. It can also set its own `latency`.
+
+`when` maps a request value, written as in [templates](#-response-templates) (`body.amount`, `query.mode`, `header.x-tenant`, `path.id`, `method`), to a matcher:
+
+| Matcher | Holds when the value… |
+|---|---|
+| `value` or `{ eq: value }` | equals it. Loose: `"5"` equals `5`, `"true"` equals `true` |
+| `{ ne: value }` | differs from it, or is missing |
+| `{ gt: n }`, `{ gte: n }`, `{ lt: n }`, `{ lte: n }` | is a number (or a numeric string) in range |
+| `{ in: [a, b] }`, `{ not_in: [a, b] }` | is one of the list, or none of it (missing counts as none) |
+| `{ contains: x }` | is a string containing `x`, or an array with an element equal to `x` |
+| `{ matches: 'regex' }` | matches the regular expression |
+| `{ exists: true }`, `{ exists: false }` | is present and not `null`, or not |
+
+Several matchers in one object must all hold: `{ gte: 100, lt: 500 }`.
+
+> [!TIP]
+> Regular expressions use Rust's `regex` crate, which runs in linear time, so a pattern cannot be made slow by the input. Matchers are checked when the config loads, like templates.
+
 ## 🚥 Per-route limits
 
 A real service often has one slow endpoint with its own small pool, such as a payments call backed by a slower database, inside a larger shared pool. Give that route its own `capacity` and `rate_limit`:
@@ -303,6 +359,25 @@ Route rejections use the route's own `reject_status` and `status`, and are count
 
 Route counters survive config changes: a `PATCH` keeps the in-flight count, queue and rate-limit tokens of every route with the same method and path. Raising a route's `max_concurrency` lets its waiting requests in at once.
 
+## 🔌 Network faults
+
+Real outages are often not clean error responses. `network` changes how a response is delivered, globally or per route:
+
+```yaml
+network:
+  reset_rate: 0.01      # close the connection before sending anything
+  truncate_rate: 0.01   # send the headers and half the body, then close
+  bytes_per_sec: 2048   # send the body at this speed (0 = unlimited)
+```
+
+| Fault | What the client sees | curl reports |
+|---|---|---|
+| `reset_rate` | No response at all | `(52) Empty reply from server` |
+| `truncate_rate` | Status, headers and the full `Content-Length`, but only half the body | `(18) transfer closed with outstanding read data remaining` |
+| `bytes_per_sec` | Headers at once, then a slow body | a long transfer time |
+
+These test what latency and error codes cannot: read timeouts as opposed to connect timeouts, retries of requests that may or may not have been processed, and parsers fed incomplete bodies. Faults apply to normal and injected-error responses, after the latency. They are counted in `chokepoint_network_faults_total{kind}`.
+
 ## 🔁 Change it while the test runs
 
 ```bash
@@ -323,9 +398,37 @@ curl -X POST 127.0.0.1:8080/__admin/reload
 | `POST /__admin/reload` | Reloads the config file |
 | `GET /__admin/config` | Returns the current config |
 | `GET /__admin/stats` | Returns in-flight and queued requests, plus counters |
+| `GET /__admin/timeline` | Shows the timeline: running, elapsed time, applied steps |
+| `POST /__admin/timeline/start` | Starts the timeline from zero, replacing a running one |
+| `POST /__admin/timeline/stop` | Stops the timeline; the config stays as it is |
 | `GET /metrics` | Prometheus metrics |
 
 `PATCH` and `PUT` accept JSON or YAML. Invalid values, including misspelled field names, return `400` and leave the config unchanged.
+
+## ⏱️ Timeline
+
+For a test you want to repeat exactly, put the changes in the config instead of sending them by hand:
+
+```yaml
+timeline:
+  autostart: false        # true: starts with chokepoint
+  steps:
+    - at: 60s
+      patch:
+        capacity: { max_concurrency: 10 }
+        latency: { dist: lognormal, median_ms: 300, p99_ms: 2000 }
+    - at: 90s
+      patch: { network: { truncate_rate: 0.05 } }
+    - at: 120s
+      reset: true         # back to the config the timeline started with
+```
+
+- `at` is the time since the timeline started: `1500ms`, `90s`, `2m`, `1h`, or a number of seconds.
+- `patch` is applied like `PATCH /__admin/config`, so route counters carry over.
+- `reset` goes back to the config as it was when the timeline started.
+- Each step is tried when the config loads. A step that would produce an invalid config is rejected at once, not halfway through your test.
+
+Start the timeline from your load test so both clocks line up. `k6/degrade.js` does this with `MODE=timeline`, in k6's `setup()`.
 
 ## 🎯 Measuring the impact on your app
 
@@ -349,6 +452,8 @@ sequenceDiagram
 ```bash
 k6 run -e APP_URL=http://127.0.0.1:9000/api/orders -e MOCK_URL=http://127.0.0.1:8080 k6/degrade.js
 ```
+
+With `-e MODE=timeline`, the script starts the [timeline](#%EF%B8%8F-timeline) in chokepoint's config instead of sending the changes itself. The example config's timeline matches the default 60 s phases.
 
 `RATE` sets requests per second (default `300`) and `PHASE_S` sets seconds per phase (default `60`). The k6 summary reports each phase separately. Here is a 300 req/s run with 20 s phases, aimed at chokepoint itself:
 
@@ -395,6 +500,8 @@ If that is below the incoming rate, the queue built up during an outage never dr
 | `chokepoint_queue_wait_seconds` | histogram | Time spent waiting for a slot |
 | `chokepoint_config_*` | gauge | Current limits, so config changes show up on your graphs |
 | `chokepoint_route_in_flight{route}`, `chokepoint_route_queued{route}`, `chokepoint_route_config_max_concurrency{route}` | gauge | The same, for each route with its own limits. `route` is `METHOD /path` |
+| `chokepoint_network_faults_total{kind}` | counter | `reset` · `truncated` · `throttled` |
+| `chokepoint_timeline_running`, `chokepoint_timeline_applied_steps` | gauge | Timeline progress, to mark steps on your graphs |
 
 Put these next to your app's own metrics on one dashboard. That is where cause and effect become visible. [`deploy/prometheus.yml`](deploy/prometheus.yml) has a commented-out job for adding your app.
 
@@ -406,7 +513,7 @@ Put these next to your app's own metrics on one dashboard. That is where cause a
 
 ## 🧭 Limitations
 
-- There are no network-level faults (connection resets, slow response bodies). For those, put [Toxiproxy](https://github.com/Shopify/toxiproxy) in front of chokepoint.
+- Network faults work at the HTTP level. Lower-level faults, such as packet loss or a slow TCP handshake, need a tool like [Toxiproxy](https://github.com/Shopify/toxiproxy) in front of chokepoint.
 - State lives in memory, in one process. Several instances behind a load balancer each have their own capacity and config.
 - The admin API has no authentication. Run chokepoint on a private network only; see [SECURITY.md](SECURITY.md).
 

@@ -41,6 +41,12 @@ errors:
   hang_rate: 0.0           # share that holds a slot for hang_ms, then gets 504
   hang_ms: 30000
 
+# Default network faults: how the response is delivered, not what it says.
+network:
+  reset_rate: 0            # close the connection before sending anything
+  truncate_rate: 0         # send headers and half the body, then close
+  bytes_per_sec: 0         # body speed limit (0 = unlimited)
+
 # The first matching route wins. ":name" captures a path segment, a trailing "*" matches the rest.
 # Bodies and header values are templates: {{ source | filter }}
 #   sources: path.<name>  query.<name>  header.<name>  body.<field>.<field>[0]  body
@@ -50,6 +56,10 @@ errors:
 #               random.digits(len)  random.pick('a', 'b')  uuid  seq(start)  now.ms  now.s  now.iso(offset_s)
 #   filters: json  default:<value>  upper  lower  raw
 # In JSON responses, strings are escaped for use inside "...". Outside quotes, add | json.
+#
+# `responses` lists alternatives: the first one whose `when` matches the request wins,
+# else one of those with a `weight` is picked, else the route's own response is used.
+# Matchers: eq ne gt gte lt lte in not_in contains matches exists (a plain value = eq).
 # See the README for details.
 routes:
   - method: GET
@@ -59,6 +69,7 @@ routes:
   - method: POST
     path: /v1/payments
     status: 201
+    echo_headers: [x-correlation-id]
     headers:
       X-Request-Id: "{{header.x-request-id | default:'generated'}}"
     body: >-
@@ -67,6 +78,14 @@ routes:
       "orderId":"{{body.orderId}}","amount":{{body.amount | default:0 | json}},
       "currency":"{{body.currency | default:'TRY' | upper}}",
       "firstItem":{{body.items[0] | json}}}
+    responses:
+      - when: { body.amount: { gt: 10000 } }
+        status: 402
+        body: '{"error":"LIMIT_EXCEEDED","limit":10000,"amount":{{body.amount | json}}}'
+        latency: { dist: fixed, ms: 15 }
+      - when: { header.x-test-scenario: decline }
+        status: 422
+        body: '{"error":"CARD_DECLINED"}'
     # this route is slower and fails more often
     latency: { dist: lognormal, median_ms: 120, p99_ms: 900 }
     errors: { error_rate: 0.03, error_status: 502 }
@@ -78,3 +97,16 @@ routes:
     path: /health
     body: '{"status":"UP"}'
     latency: { dist: none }
+
+# Scheduled config changes. Each step is a patch (like PATCH /__admin/config) or a
+# reset to the config the timeline started with. With autostart: false, start it with
+# POST /__admin/timeline/start, e.g. from k6 (MODE=timeline in k6/degrade.js).
+timeline:
+  autostart: false
+  steps:
+    - at: 60s
+      patch:
+        capacity: { max_concurrency: 10 }
+        latency: { dist: lognormal, median_ms: 300, p99_ms: 2000 }
+    - at: 120s
+      reset: true
