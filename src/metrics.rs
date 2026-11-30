@@ -1,0 +1,279 @@
+//! Counters, histograms and the Prometheus text served at /metrics.
+//!
+//! To add a counter, add a variant to `Outcome` or `NetFault` (and to its `ALL` list):
+//! storage, /__admin/stats and /metrics follow from that.
+
+use crate::config::{Config, Route};
+use crate::sim::Gate;
+use std::fmt::Write;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::time::Duration;
+
+/// How a request ended. Every request is counted under exactly one outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    ErrorInjected,
+    HangInjected,
+    RejectedQueueFull,
+    RejectedQueueTimeout,
+    RejectedRateLimit,
+    RejectedRouteQueueFull,
+    RejectedRouteQueueTimeout,
+    RejectedRouteRateLimit,
+    NotFound,
+}
+
+impl Outcome {
+    /// In declaration order, which is also the storage index.
+    pub const ALL: [Outcome; 10] = [
+        Outcome::Ok,
+        Outcome::ErrorInjected,
+        Outcome::HangInjected,
+        Outcome::RejectedQueueFull,
+        Outcome::RejectedQueueTimeout,
+        Outcome::RejectedRateLimit,
+        Outcome::RejectedRouteQueueFull,
+        Outcome::RejectedRouteQueueTimeout,
+        Outcome::RejectedRouteRateLimit,
+        Outcome::NotFound,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Outcome::Ok => "ok",
+            Outcome::ErrorInjected => "error_injected",
+            Outcome::HangInjected => "hang_injected",
+            Outcome::RejectedQueueFull => "rejected_queue_full",
+            Outcome::RejectedQueueTimeout => "rejected_queue_timeout",
+            Outcome::RejectedRateLimit => "rejected_rate_limit",
+            Outcome::RejectedRouteQueueFull => "rejected_route_queue_full",
+            Outcome::RejectedRouteQueueTimeout => "rejected_route_queue_timeout",
+            Outcome::RejectedRouteRateLimit => "rejected_route_rate_limit",
+            Outcome::NotFound => "not_found",
+        }
+    }
+}
+
+/// A network fault applied to a response; also counted under its outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetFault {
+    Reset,
+    Truncated,
+    Throttled,
+}
+
+impl NetFault {
+    pub const ALL: [NetFault; 3] = [NetFault::Reset, NetFault::Truncated, NetFault::Throttled];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            NetFault::Reset => "reset",
+            NetFault::Truncated => "truncated",
+            NetFault::Throttled => "throttled",
+        }
+    }
+}
+
+/// Timeline progress, shown as gauges.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TimelineGauges {
+    pub running: bool,
+    pub applied: usize,
+    pub skipped: usize,
+}
+
+const BUCKETS_S: [f64; 15] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0];
+
+#[derive(Default)]
+pub struct Histogram {
+    buckets: [AtomicU64; 16], // last one is +Inf
+    sum_us: AtomicU64,
+}
+
+impl Histogram {
+    pub fn observe(&self, d: Duration) {
+        let s = d.as_secs_f64();
+        let i = BUCKETS_S.iter().position(|b| s <= *b).unwrap_or(BUCKETS_S.len());
+        self.buckets[i].fetch_add(1, SeqCst);
+        self.sum_us.fetch_add(d.as_micros() as u64, SeqCst);
+    }
+
+    fn render(&self, name: &str, help: &str, out: &mut String) {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+        let mut cum = 0;
+        for (i, b) in BUCKETS_S.iter().enumerate() {
+            cum += self.buckets[i].load(SeqCst);
+            let _ = writeln!(out, "{name}_bucket{{le=\"{b}\"}} {cum}");
+        }
+        cum += self.buckets[BUCKETS_S.len()].load(SeqCst);
+        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {cum}");
+        let _ = writeln!(out, "{name}_sum {}", self.sum_us.load(SeqCst) as f64 / 1e6);
+        let _ = writeln!(out, "{name}_count {cum}");
+    }
+}
+
+#[derive(Default)]
+pub struct Metrics {
+    outcomes: [AtomicU64; Outcome::ALL.len()],
+    faults: [AtomicU64; NetFault::ALL.len()],
+    /// Time from arrival to response, for requests that got a slot.
+    pub latency: Histogram,
+    /// Time spent waiting for a slot.
+    pub queue_wait: Histogram,
+}
+
+/// Name, help text and how to read the value from a route.
+type RouteGauge = (&'static str, &'static str, fn(&Route) -> f64);
+
+impl Metrics {
+    pub fn count(&self, o: Outcome) {
+        self.outcomes[o as usize].fetch_add(1, SeqCst);
+    }
+
+    pub fn fault(&self, f: NetFault) {
+        self.faults[f as usize].fetch_add(1, SeqCst);
+    }
+
+    pub fn get(&self, o: Outcome) -> u64 {
+        self.outcomes[o as usize].load(SeqCst)
+    }
+
+    pub fn fault_count(&self, f: NetFault) -> u64 {
+        self.faults[f as usize].load(SeqCst)
+    }
+
+    pub fn counters(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        Outcome::ALL.into_iter().map(|o| (o.name(), self.get(o)))
+    }
+
+    pub fn fault_counters(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        NetFault::ALL.into_iter().map(|f| (f.name(), self.fault_count(f)))
+    }
+
+    pub fn render(&self, gate: &Gate, cfg: &Config, timeline: TimelineGauges) -> String {
+        let mut out = String::new();
+        out.push_str(
+            "# HELP chokepoint_requests_total Requests by outcome.\n# TYPE chokepoint_requests_total counter\n",
+        );
+        for (k, v) in self.counters() {
+            let _ = writeln!(out, "chokepoint_requests_total{{outcome=\"{k}\"}} {v}");
+        }
+        out.push_str(
+            "# HELP chokepoint_network_faults_total Responses with a network fault, by kind.\n\
+             # TYPE chokepoint_network_faults_total counter\n",
+        );
+        for (k, v) in self.fault_counters() {
+            let _ = writeln!(out, "chokepoint_network_faults_total{{kind=\"{k}\"}} {v}");
+        }
+
+        let gauges = [
+            ("chokepoint_in_flight", "Requests holding a slot.", gate.in_flight.load(SeqCst) as f64),
+            ("chokepoint_queued", "Requests waiting for a slot.", gate.queued.load(SeqCst) as f64),
+            (
+                "chokepoint_config_max_concurrency",
+                "Configured slot count (0 = unlimited).",
+                cfg.capacity.max_concurrency as f64,
+            ),
+            ("chokepoint_config_queue_size", "Configured queue size.", cfg.capacity.queue_size as f64),
+            ("chokepoint_config_rate_limit_rps", "Configured rate limit (0 = off).", cfg.rate_limit.rps),
+            ("chokepoint_timeline_running", "1 while a timeline is running.", f64::from(u8::from(timeline.running))),
+            (
+                "chokepoint_timeline_applied_steps",
+                "Timeline steps applied since it last started.",
+                timeline.applied as f64,
+            ),
+            (
+                "chokepoint_timeline_skipped_steps",
+                "Timeline steps skipped because they did not apply.",
+                timeline.skipped as f64,
+            ),
+        ];
+        for (name, help, v) in gauges {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}");
+        }
+
+        let limited: Vec<&Route> = cfg.routes.iter().filter(|r| r.has_limits()).collect();
+        if !limited.is_empty() {
+            let route_gauges: [RouteGauge; 3] = [
+                ("chokepoint_route_in_flight", "Requests holding one of the route's own slots.", |r| {
+                    r.state.gate.in_flight.load(SeqCst) as f64
+                }),
+                ("chokepoint_route_queued", "Requests waiting for one of the route's own slots.", |r| {
+                    r.state.gate.queued.load(SeqCst) as f64
+                }),
+                ("chokepoint_route_config_max_concurrency", "Route slot count (0 = unlimited or none).", |r| {
+                    r.state.max_concurrency.load(SeqCst) as f64
+                }),
+            ];
+            for (name, help, value) in route_gauges {
+                let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
+                for r in &limited {
+                    let label = r.key().replace('\\', "\\\\").replace('"', "\\\"");
+                    let _ = writeln!(out, "{name}{{route=\"{label}\"}} {}", value(r));
+                }
+            }
+        }
+
+        self.latency.render(
+            "chokepoint_response_seconds",
+            "Arrival to response, for requests that got a slot.",
+            &mut out,
+        );
+        self.queue_wait.render("chokepoint_queue_wait_seconds", "Time spent waiting for a slot.", &mut out);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_follow_storage_order() {
+        for (i, o) in Outcome::ALL.iter().enumerate() {
+            assert_eq!(*o as usize, i, "{}", o.name());
+        }
+        for (i, f) in NetFault::ALL.iter().enumerate() {
+            assert_eq!(*f as usize, i, "{}", f.name());
+        }
+    }
+
+    #[test]
+    fn render() {
+        let m = Metrics::default();
+        for _ in 0..3 {
+            m.count(Outcome::Ok);
+        }
+        m.count(Outcome::RejectedRateLimit);
+        m.fault(NetFault::Truncated);
+        m.latency.observe(Duration::from_millis(3));
+        m.latency.observe(Duration::from_secs(2));
+        m.latency.observe(Duration::from_secs(500));
+        let gate = Gate::default();
+        gate.queued.fetch_add(4, SeqCst);
+        let out = m.render(&gate, &Config::default(), TimelineGauges { running: true, applied: 2, skipped: 1 });
+
+        for line in [
+            "chokepoint_requests_total{outcome=\"ok\"} 3",
+            "chokepoint_requests_total{outcome=\"rejected_rate_limit\"} 1",
+            "chokepoint_requests_total{outcome=\"not_found\"} 0",
+            "chokepoint_network_faults_total{kind=\"truncated\"} 1",
+            "chokepoint_queued 4",
+            "chokepoint_config_max_concurrency 100",
+            "chokepoint_timeline_running 1",
+            "chokepoint_timeline_applied_steps 2",
+            "chokepoint_timeline_skipped_steps 1",
+            "chokepoint_response_seconds_bucket{le=\"0.001\"} 0",
+            "chokepoint_response_seconds_bucket{le=\"0.005\"} 1",
+            "chokepoint_response_seconds_bucket{le=\"2.5\"} 2",
+            "chokepoint_response_seconds_bucket{le=\"120\"} 2",
+            "chokepoint_response_seconds_bucket{le=\"+Inf\"} 3",
+            "chokepoint_response_seconds_count 3",
+            "chokepoint_response_seconds_sum 502.003",
+            "chokepoint_queue_wait_seconds_count 0",
+        ] {
+            assert!(out.lines().any(|l| l == line), "missing line: {line}\n{out}");
+        }
+    }
+}

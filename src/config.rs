@@ -1,7 +1,6 @@
-use crate::matching::{self, Condition};
+use crate::response::{self, CompiledRoute};
 use crate::sim::RouteState;
-use crate::template::{Ctx, Escape, Template};
-use axum::http::{HeaderName, HeaderValue};
+use crate::timeline::Timeline;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,85 +41,6 @@ impl Default for Config {
             routes: vec![],
             timeline: Timeline::default(),
         }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Timeline {
-    /// Start when chokepoint starts. If false, start with POST /__admin/timeline/start.
-    pub autostart: bool,
-    pub steps: Vec<TimelineStep>,
-}
-
-impl Default for Timeline {
-    fn default() -> Self {
-        Self { autostart: true, steps: vec![] }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TimelineStep {
-    /// Time since the timeline started: `90s`, `1500ms`, `2m`, `1h`, or a number of seconds.
-    pub at: Dur,
-    /// Changes to apply, like a PATCH to /__admin/config.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub patch: Option<serde_json::Value>,
-    /// Go back to the config the timeline started with.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reset: bool,
-}
-
-/// A duration written as `90s`, `1500ms`, `2m`, `1h` or a number of seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "DurRepr", into = "String")]
-pub struct Dur(pub std::time::Duration);
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum DurRepr {
-    Seconds(f64),
-    Text(String),
-}
-
-impl TryFrom<DurRepr> for Dur {
-    type Error = String;
-    fn try_from(r: DurRepr) -> Result<Self, String> {
-        let secs = match r {
-            DurRepr::Seconds(s) => s,
-            DurRepr::Text(t) => {
-                let t = t.trim();
-                let split = t.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(t.len());
-                let (num, unit) = t.split_at(split);
-                let n: f64 = num.trim().parse().map_err(|_| format!("bad duration '{t}'"))?;
-                let scale = match unit {
-                    "ms" => 0.001,
-                    "s" | "" => 1.0,
-                    "m" => 60.0,
-                    "h" => 3600.0,
-                    _ => return Err(format!("bad duration unit in '{t}'; use ms, s, m or h")),
-                };
-                n * scale
-            }
-        };
-        if !secs.is_finite() || !(0.0..=7.0 * 86_400.0).contains(&secs) {
-            return Err(format!("duration must be between 0 and 7 days, got {secs}s"));
-        }
-        Ok(Dur(std::time::Duration::from_millis((secs * 1000.0).round() as u64)))
-    }
-}
-
-impl From<Dur> for String {
-    fn from(d: Dur) -> String {
-        d.to_string()
-    }
-}
-
-impl std::fmt::Display for Dur {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let ms = self.0.as_millis();
-        if ms % 1000 == 0 { write!(f, "{}s", ms / 1000) } else { write!(f, "{ms}ms") }
     }
 }
 
@@ -301,93 +221,6 @@ pub struct Variant {
     pub latency: Option<Latency>,
 }
 
-/// A response ready to render.
-#[derive(Debug)]
-pub struct CompiledResponse {
-    pub status: u16,
-    pub content_type: String,
-    pub escape: Escape,
-    pub body: Template,
-    pub headers: Vec<(HeaderName, Template)>,
-    pub echo_headers: Vec<HeaderName>,
-    pub latency: Option<Latency>,
-}
-
-#[derive(Debug)]
-pub struct CompiledRoute {
-    pub default: CompiledResponse,
-    pub conditional: Vec<(Vec<Condition>, CompiledResponse)>,
-    pub weighted: Vec<(f64, CompiledResponse)>,
-}
-
-impl CompiledRoute {
-    /// Picks the response for this request.
-    pub fn select(&self, ctx: &Ctx) -> &CompiledResponse {
-        if let Some((_, r)) = self.conditional.iter().find(|(conds, _)| matching::all_match(conds, ctx)) {
-            return r;
-        }
-        if !self.weighted.is_empty() {
-            let total: f64 = self.weighted.iter().map(|(w, _)| w).sum();
-            let mut roll = rand::random::<f64>() * total;
-            for (w, r) in &self.weighted {
-                if roll < *w {
-                    return r;
-                }
-                roll -= w;
-            }
-            return &self.weighted[self.weighted.len() - 1].1;
-        }
-        &self.default
-    }
-}
-
-/// The raw parts of one response, before compiling.
-struct ResponseSpec<'a> {
-    status: u16,
-    content_type: &'a str,
-    headers: &'a HashMap<String, String>,
-    body: &'a str,
-    latency: Option<&'a Latency>,
-}
-
-/// Compiles one response; `what` names it in error messages.
-fn compile_response(
-    what: &str,
-    params: &[&str],
-    echo_headers: &[HeaderName],
-    spec: ResponseSpec,
-) -> Result<CompiledResponse, String> {
-    let ResponseSpec { status, content_type, headers, body, latency } = spec;
-    check_status(&format!("{what} status"), status)?;
-    if let Some(l) = latency {
-        check_latency(l)?;
-    }
-    let body_t = Template::compile(body, params).map_err(|e| format!("{what} body: {e}"))?;
-    let mut compiled_headers = Vec::new();
-    let mut names: Vec<_> = headers.keys().collect();
-    names.sort(); // stable order
-    for k in names {
-        let v = &headers[k];
-        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| format!("bad header name: {k}"))?;
-        let t = Template::compile(v, params).map_err(|e| format!("{what} header {k}: {e}"))?;
-        if t.is_static() {
-            HeaderValue::from_str(v).map_err(|_| format!("bad header value for {k}"))?;
-        }
-        compiled_headers.push((name, t));
-    }
-    let escape = if content_type.to_ascii_lowercase().contains("json") { Escape::Json } else { Escape::None };
-    HeaderValue::from_str(content_type).map_err(|_| format!("{what}: bad content_type"))?;
-    Ok(CompiledResponse {
-        status,
-        content_type: content_type.to_string(),
-        escape,
-        body: body_t,
-        headers: compiled_headers,
-        echo_headers: echo_headers.to_vec(),
-        latency: latency.cloned(),
-    })
-}
-
 impl Default for Route {
     fn default() -> Self {
         Self {
@@ -414,11 +247,11 @@ fn check_rate(name: &str, v: f64) -> Result<(), String> {
     if (0.0..=1.0).contains(&v) { Ok(()) } else { Err(format!("{name} must be between 0 and 1, got {v}")) }
 }
 
-fn check_status(name: &str, v: u16) -> Result<(), String> {
+pub(crate) fn check_status(name: &str, v: u16) -> Result<(), String> {
     if (100..=999).contains(&v) { Ok(()) } else { Err(format!("{name} is not a valid HTTP status: {v}")) }
 }
 
-fn check_latency(l: &Latency) -> Result<(), String> {
+pub(crate) fn check_latency(l: &Latency) -> Result<(), String> {
     match *l {
         Latency::None => Ok(()),
         Latency::Fixed { ms } if ms >= 0.0 => Ok(()),
@@ -427,6 +260,18 @@ fn check_latency(l: &Latency) -> Result<(), String> {
         Latency::Lognormal { median_ms, p99_ms } if median_ms > 0.0 && p99_ms >= median_ms => Ok(()),
         _ => Err(format!("invalid latency settings: {l:?}")),
     }
+}
+
+fn check_capacity(name: &str, c: &Capacity) -> Result<(), String> {
+    check_status(&format!("{name}.reject_status"), c.reject_status)
+}
+
+fn check_rate_limit(name: &str, rl: &RateLimit) -> Result<(), String> {
+    check_status(&format!("{name}.status"), rl.status)?;
+    if rl.rps < 0.0 || rl.burst < 0.0 {
+        return Err(format!("{name} values must not be negative"));
+    }
+    Ok(())
 }
 
 fn check_errors(e: &Errors) -> Result<(), String> {
@@ -442,11 +287,8 @@ fn check_errors(e: &Errors) -> Result<(), String> {
 impl Config {
     /// Checks values and sorts the load curve. Call before using a new config.
     pub fn validate(mut self) -> Result<Self, String> {
-        check_status("capacity.reject_status", self.capacity.reject_status)?;
-        check_status("rate_limit.status", self.rate_limit.status)?;
-        if self.rate_limit.rps < 0.0 || self.rate_limit.burst < 0.0 {
-            return Err("rate_limit values must not be negative".into());
-        }
+        check_capacity("capacity", &self.capacity)?;
+        check_rate_limit("rate_limit", &self.rate_limit)?;
         check_latency(&self.latency)?;
         check_errors(&self.errors)?;
         check_network(&self.network)?;
@@ -455,13 +297,10 @@ impl Config {
                 return Err(format!("route path must start with '/': {}", r.path));
             }
             if let Some(c) = &r.capacity {
-                check_status("route capacity.reject_status", c.reject_status)?;
+                check_capacity(&format!("route {} capacity", r.path), c)?;
             }
             if let Some(rl) = &r.rate_limit {
-                check_status("route rate_limit.status", rl.status)?;
-                if rl.rps < 0.0 || rl.burst < 0.0 {
-                    return Err(format!("route {} rate_limit values must not be negative", r.path));
-                }
+                check_rate_limit(&format!("route {} rate_limit", r.path), rl)?;
             }
             r.state.max_concurrency.store(r.capacity.as_ref().map_or(0, |c| c.max_concurrency), SeqCst);
             if let Some(l) = &r.latency {
@@ -473,84 +312,13 @@ impl Config {
             if let Some(n) = &r.network {
                 check_network(n).map_err(|e| format!("route {} network: {e}", r.path))?;
             }
-            let params: Vec<&str> = r.path.split('/').filter_map(|s| s.strip_prefix(':')).collect();
-            let echo: Vec<HeaderName> = r
-                .echo_headers
-                .iter()
-                .map(|h| HeaderName::from_bytes(h.as_bytes()).map_err(|_| format!("bad echo_headers name: {h}")))
-                .collect::<Result<_, _>>()?;
-            let what = format!("route {}", r.path);
-            let spec = ResponseSpec {
-                status: r.status,
-                content_type: &r.content_type,
-                headers: &r.headers,
-                body: &r.body,
-                latency: None,
-            };
-            let default = compile_response(&what, &params, &echo, spec)?;
-            let (mut conditional, mut weighted) = (Vec::new(), Vec::new());
-            for (i, v) in r.responses.iter().enumerate() {
-                let what = format!("route {} responses[{i}]", r.path);
-                let mut headers = r.headers.clone();
-                headers.extend(v.headers.clone());
-                let spec = ResponseSpec {
-                    status: v.status.unwrap_or(r.status),
-                    content_type: v.content_type.as_deref().unwrap_or(&r.content_type),
-                    headers: &headers,
-                    body: v.body.as_deref().unwrap_or(&r.body),
-                    latency: v.latency.as_ref(),
-                };
-                let compiled = compile_response(&what, &params, &echo, spec)?;
-                match (&v.when, v.weight) {
-                    (Some(when), None) => conditional
-                        .push((matching::compile(when, &params).map_err(|e| format!("{what}: {e}"))?, compiled)),
-                    (None, Some(w)) if w > 0.0 && w.is_finite() => weighted.push((w, compiled)),
-                    (None, Some(w)) => return Err(format!("{what}: weight must be a positive number, got {w}")),
-                    (Some(_), Some(_)) => return Err(format!("{what}: use either 'when' or 'weight', not both")),
-                    (None, None) => return Err(format!("{what}: needs 'when' or 'weight'")),
-                }
-            }
-            r.compiled = Some(Arc::new(CompiledRoute { default, conditional, weighted }));
+            r.compiled = Some(Arc::new(response::compile_route(r)?));
         }
         self.load_curve.sort_by_key(|s| s.above_inflight);
-        self.check_timeline()?;
+        let mut timeline = std::mem::take(&mut self.timeline);
+        timeline.check(&self)?;
+        self.timeline = timeline;
         Ok(self)
-    }
-
-    /// Checks each step's shape, then plays the timeline on a copy of this config so a
-    /// step that would produce an invalid config is caught now, not mid-test.
-    fn check_timeline(&mut self) -> Result<(), String> {
-        if self.timeline.steps.is_empty() {
-            return Ok(());
-        }
-        self.timeline.steps.sort_by_key(|s| s.at);
-        let mut base = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
-        if let Some(o) = base.as_object_mut() {
-            o.remove("timeline");
-        }
-        let mut current = base.clone();
-        for (i, step) in self.timeline.steps.iter().enumerate() {
-            let what = format!("timeline step {} (at {})", i + 1, step.at);
-            match (&step.patch, step.reset) {
-                (Some(_), true) => return Err(format!("{what}: use either 'patch' or 'reset', not both")),
-                (None, false) => return Err(format!("{what}: needs 'patch' or 'reset: true'")),
-                (None, true) => current = base.clone(),
-                (Some(p), false) => {
-                    let Some(obj) = p.as_object() else {
-                        return Err(format!("{what}: patch must be an object"));
-                    };
-                    if let Some(k) = ["timeline", "listen"].iter().find(|k| obj.contains_key(**k)) {
-                        return Err(format!("{what}: a step cannot change '{k}'"));
-                    }
-                    merge(&mut current, p.clone());
-                }
-            }
-            serde_json::from_value::<Config>(current.clone())
-                .map_err(|e| e.to_string())
-                .and_then(Config::validate)
-                .map_err(|e| format!("{what}: {e}"))?;
-        }
-        Ok(())
     }
 
     /// This config with `patch` merged in (JSON merge patch), validated.
@@ -595,6 +363,7 @@ pub fn merge(base: &mut serde_json::Value, patch: serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::template::Escape;
 
     fn from_yaml(y: &str) -> Result<Config, String> {
         serde_yaml::from_str::<Config>(y).map_err(|e| e.to_string()).and_then(Config::validate)
@@ -708,8 +477,8 @@ mod tests {
     #[test]
     fn route_limits() {
         for (yaml, expected) in [
-            ("routes: [{ path: /a, capacity: { reject_status: 7 } }]", "route capacity.reject_status"),
-            ("routes: [{ path: /a, rate_limit: { status: 7 } }]", "route rate_limit.status"),
+            ("routes: [{ path: /a, capacity: { reject_status: 7 } }]", "route /a capacity.reject_status"),
+            ("routes: [{ path: /a, rate_limit: { status: 7 } }]", "route /a rate_limit.status"),
             ("routes: [{ path: /a, rate_limit: { rps: -1 } }]", "must not be negative"),
             ("routes: [{ path: /a, capacity: { slots: 1 } }]", "unknown field"),
         ] {
@@ -740,22 +509,6 @@ mod tests {
         assert_eq!(new.routes[0].state.gate.in_flight.load(SeqCst), 1);
         assert_eq!(new.routes[0].state.max_concurrency.load(SeqCst), 3, "new limit applies");
         assert!(!Arc::ptr_eq(&new.routes[1].state, &old.routes[0].state), "GET /a is another route");
-    }
-
-    #[test]
-    fn durations() {
-        let d = |y: &str| serde_yaml::from_str::<Dur>(y).map(|d| d.0.as_millis());
-        assert_eq!(d("90s").unwrap(), 90_000);
-        assert_eq!(d("1500ms").unwrap(), 1500);
-        assert_eq!(d("2m").unwrap(), 120_000);
-        assert_eq!(d("1h").unwrap(), 3_600_000);
-        assert_eq!(d("2.5").unwrap(), 2500);
-        assert_eq!(d("'7'").unwrap(), 7000);
-        for bad in ["abc", "5d", "-1", "9999999", "1x"] {
-            assert!(d(bad).is_err(), "{bad}");
-        }
-        assert_eq!(String::from(Dur(std::time::Duration::from_millis(1500))), "1500ms");
-        assert_eq!(String::from(Dur(std::time::Duration::from_secs(60))), "60s");
     }
 
     #[test]

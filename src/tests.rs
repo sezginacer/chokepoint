@@ -3,7 +3,12 @@
 
 use super::*;
 use axum::body::to_bytes;
+use axum::body::{Body, Bytes};
 use axum::http::Request;
+use axum::http::{HeaderMap, Method, StatusCode};
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
+use tokio::time::Instant;
 use tower::ServiceExt;
 
 fn state(yaml: &str) -> Arc<AppState> {
@@ -54,7 +59,7 @@ async fn until(cond: impl Fn() -> bool) {
 }
 
 fn counter(st: &AppState, name: &str) -> u64 {
-    st.metrics.counters().iter().find(|(k, _)| *k == name).unwrap().1
+    st.metrics.counters().find(|(k, _)| *k == name).unwrap().1
 }
 
 const SLOW_ONE_SLOT: &str = "
@@ -79,7 +84,8 @@ fn route_matching() {
     .validate()
     .unwrap();
     let find = |m: &str, p: &str| {
-        match_route(&cfg.routes, &Method::from_bytes(m.as_bytes()).unwrap(), p).map(|(r, ps)| (r.path.clone(), ps))
+        service::match_route(&cfg.routes, &Method::from_bytes(m.as_bytes()).unwrap(), p)
+            .map(|(r, ps)| (r.path.clone(), ps))
     };
 
     let (path, params) = find("post", "/orders/A%2042").unwrap();
@@ -595,14 +601,15 @@ async fn timeline_applies_steps_then_resets() {
     let s = get(&st, "/__admin/timeline").await.json();
     until(|| !get_running(&st)).await;
     assert_eq!(s["applied"], 2);
-    assert_eq!(s["steps"][0]["applied"], true);
+    assert_eq!(s["steps"][0]["state"], "applied");
+    assert_eq!(s["skipped"], 0);
     let m = get(&st, "/metrics").await.body;
     assert!(m.contains("chokepoint_timeline_applied_steps 2"));
     assert!(m.contains("chokepoint_timeline_running 0"));
 }
 
 fn get_running(st: &AppState) -> bool {
-    st.timeline.lock().unwrap().task.as_ref().is_some_and(|t| !t.is_finished())
+    timeline::gauges(st).running
 }
 
 #[tokio::test(start_paused = true)]
@@ -662,7 +669,7 @@ async fn network_reset_sends_nothing() {
     let (_, headers, body, _) = call_raw(&st, "/reset").await;
     assert!(body.is_err(), "the body fails before any byte");
     assert!(!headers.contains_key("content-type"), "no response headers either");
-    assert_eq!(st.metrics.network_reset.load(SeqCst), 1);
+    assert_eq!(st.metrics.fault_count(metrics::NetFault::Reset), 1);
     assert_eq!(counter(&st, "ok"), 1, "still counted under its outcome");
 }
 
@@ -673,7 +680,7 @@ async fn network_truncate_announces_full_length_then_fails() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["content-length"], "10");
     assert!(body.is_err());
-    assert_eq!(st.metrics.network_truncated.load(SeqCst), 1);
+    assert_eq!(st.metrics.fault_count(metrics::NetFault::Truncated), 1);
 
     let (_, _, body, took) = call_raw(&st, "/cut-slow").await;
     assert!(body.is_err());
@@ -688,7 +695,7 @@ async fn network_throttle_limits_body_speed() {
     assert_eq!(headers["content-length"], "1000");
     assert_eq!(body.unwrap().len(), 1000);
     assert_eq!(took, Duration::from_secs(2));
-    assert_eq!(st.metrics.network_throttled.load(SeqCst), 1);
+    assert_eq!(st.metrics.fault_count(metrics::NetFault::Throttled), 1);
 
     let (_, _, body, took) = call_raw(&st, "/clean").await;
     assert_eq!((body.unwrap().as_ref(), took), (b"{}".as_ref(), Duration::ZERO), "route override turns faults off");
@@ -721,4 +728,68 @@ fn import_command() {
     std::fs::write(dir.join("sw.yaml"), "swagger: '2.0'").unwrap();
     assert_eq!(run_import(&[dir.join("sw.yaml").display().to_string()]), 1);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeline_step_that_no_longer_applies_is_skipped() {
+    let st = state(
+        "routes: [{ path: /a }]
+errors: { error_rate: 0 }
+timeline:
+  autostart: false
+  steps: [{ at: 1s, patch: { errors: { hang_rate: 0.6 } } }]",
+    );
+    call(&st, "POST", "/__admin/timeline/start", &[], "").await;
+    // A PATCH that would break a configured step is refused...
+    let r = call(&st, "PATCH", "/__admin/config", &[], r#"{"errors":{"error_rate":0.5}}"#).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // ...but a config without that timeline is fine, while the old timeline keeps running.
+    let r =
+        call(&st, "PATCH", "/__admin/config", &[], r#"{"errors":{"error_rate":0.5},"timeline":{"steps":[]}}"#).await;
+    assert_eq!(r.status, StatusCode::OK);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    until(|| !get_running(&st)).await;
+
+    let s = get(&st, "/__admin/timeline").await.json();
+    assert_eq!((s["applied"].as_u64(), s["skipped"].as_u64()), (Some(0), Some(1)));
+    assert_eq!(s["steps"][0]["state"], "skipped");
+    assert!(s["steps"][0]["error"].as_str().unwrap().contains("must not exceed 1"));
+    assert_eq!(st.cfg.load().errors.hang_rate, 0.0, "nothing applied");
+    assert!(get(&st, "/metrics").await.body.contains("chokepoint_timeline_skipped_steps 1"));
+}
+
+/// Without serialised changes, two PATCHes at once can both start from the old config,
+/// and the one that lands last silently drops the other's change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_config_changes_are_not_lost() {
+    let patches = [
+        r#"{"capacity":{"max_concurrency":7}}"#,
+        r#"{"capacity":{"queue_size":77}}"#,
+        r#"{"capacity":{"queue_timeout_ms":777}}"#,
+        r#"{"rate_limit":{"burst":3}}"#,
+        r#"{"errors":{"error_status":599}}"#,
+        r#"{"errors":{"hang_ms":5}}"#,
+        r#"{"network":{"bytes_per_sec":9}}"#,
+        r#"{"latency":{"dist":"fixed","ms":1}}"#,
+    ];
+    for _ in 0..20 {
+        let st = state("routes: [{ path: /a }]");
+        let tasks: Vec<_> = patches
+            .into_iter()
+            .map(|p| {
+                let st = st.clone();
+                tokio::spawn(async move { call(&st, "PATCH", "/__admin/config", &[], p).await.status })
+            })
+            .collect();
+        for t in tasks {
+            assert_eq!(t.await.unwrap(), StatusCode::OK);
+        }
+        let c = st.cfg.load();
+        assert_eq!(
+            (c.capacity.max_concurrency, c.capacity.queue_size, c.capacity.queue_timeout_ms, c.rate_limit.burst),
+            (7, 77, 777, 3.0)
+        );
+        assert_eq!((c.errors.error_status, c.errors.hang_ms, c.network.bytes_per_sec), (599, 5, 9));
+        assert!(matches!(c.latency, config::Latency::Fixed { ms } if ms == 1.0));
+    }
 }

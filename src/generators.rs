@@ -3,6 +3,7 @@
 //! Arguments are literals only (numbers, quoted strings, true/false) and are checked
 //! when the config is loaded, including size limits, so rendering cannot fail or blow up.
 
+use crate::template::{parse_literal, split_unquoted};
 use serde_json::{Number, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -62,12 +63,12 @@ pub fn is_generator(s: &str) -> bool {
     name.starts_with("random.") || name.starts_with("now.") || matches!(name, "seq" | "uuid" | "rand" | "now_ms")
 }
 
-/// Parses `name` or `name(arg, ...)`. `parse_literal` reads one argument.
-pub fn parse(s: &str, parse_literal: impl Fn(&str) -> Result<Value, String>) -> Result<Gen, String> {
+/// Parses `name` or `name(arg, ...)`; arguments are literals like in `default:`.
+pub fn parse(s: &str) -> Result<Gen, String> {
     let (name, args) = match s.find('(') {
         Some(i) => {
             let inner = s[i + 1..].strip_suffix(')').ok_or("missing ')' after the arguments")?;
-            let args = split_args(inner)?.into_iter().map(&parse_literal).collect::<Result<Vec<_>, _>>()?;
+            let args = split_args(inner)?.into_iter().map(parse_literal).collect::<Result<Vec<_>, _>>()?;
             (s[..i].trim(), args)
         }
         None => (s, vec![]),
@@ -182,28 +183,12 @@ fn split_args(s: &str) -> Result<Vec<&str>, String> {
     if s.trim().is_empty() {
         return Ok(vec![]);
     }
-    let mut out = Vec::new();
-    let mut quote: Option<char> = None;
-    let mut start = 0;
-    for (i, c) in s.char_indices() {
-        match (quote, c) {
-            (None, '"' | '\'') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            (None, ',') => {
-                out.push(s[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if quote.is_some() {
-        return Err("unclosed quote in arguments".into());
-    }
-    out.push(s[start..].trim());
-    if out.iter().any(|a| a.is_empty()) {
+    let args: Vec<&str> =
+        split_unquoted(s, ',').map_err(|e| format!("{e} in arguments"))?.into_iter().map(str::trim).collect();
+    if args.iter().any(|a| a.is_empty()) {
         return Err("empty argument".into());
     }
-    Ok(out)
+    Ok(args)
 }
 
 fn int_arg(v: &Value, what: &str) -> Result<i64, String> {

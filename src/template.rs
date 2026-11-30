@@ -16,7 +16,7 @@
 use crate::generators::{self, Gen};
 use axum::http::HeaderMap;
 use serde_json::{Map, Value};
-use std::cell::OnceCell;
+use std::sync::OnceLock;
 
 const MAX_EXPR_LEN: usize = 512;
 const MAX_PATH_DEPTH: usize = 32;
@@ -104,24 +104,24 @@ fn parse_expr(inner: &str, path_params: &[&str]) -> Result<Seg, String> {
     if inner.len() > MAX_EXPR_LEN {
         return Err("expression is too long".into());
     }
-    let mut parts = split_pipes(inner)?.into_iter();
+    let mut parts = split_unquoted(inner, '|')?.into_iter();
     let src = parse_source(parts.next().unwrap_or_default().trim(), path_params)?;
     let filters = parts.map(|f| parse_filter(f.trim())).collect::<Result<_, _>>()?;
     Ok(Seg::Expr { src, filters })
 }
 
-/// Splits on `|`, except inside quotes (so `default:"a|b"` works).
-fn split_pipes(s: &str) -> Result<Vec<&str>, String> {
+/// Splits on `sep`, except inside single or double quotes (so `default:"a|b"` works).
+pub(crate) fn split_unquoted(s: &str, sep: char) -> Result<Vec<&str>, String> {
     let mut out = Vec::new();
     let mut quote: Option<char> = None;
     let mut start = 0;
     for (i, c) in s.char_indices() {
-        match (quote, c) {
-            (None, '"' | '\'') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            (None, '|') => {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == sep => {
                 out.push(&s[start..i]);
-                start = i + 1;
+                start = i + c.len_utf8();
             }
             _ => {}
         }
@@ -135,7 +135,7 @@ fn split_pipes(s: &str) -> Result<Vec<&str>, String> {
 
 fn parse_source(s: &str, path_params: &[&str]) -> Result<Source, String> {
     if generators::is_generator(s) {
-        return generators::parse(s, parse_literal).map(Source::Gen);
+        return generators::parse(s).map(Source::Gen);
     }
     let named = |prefix: &str| s.strip_prefix(prefix).filter(|n| !n.is_empty());
     Ok(match s {
@@ -240,7 +240,7 @@ fn parse_filter(s: &str) -> Result<Filter, String> {
     }
 }
 
-fn parse_literal(a: &str) -> Result<Value, String> {
+pub(crate) fn parse_literal(a: &str) -> Result<Value, String> {
     let quoted =
         a.len() >= 2 && ((a.starts_with('"') && a.ends_with('"')) || (a.starts_with('\'') && a.ends_with('\'')));
     if quoted {
@@ -274,6 +274,7 @@ impl Selector {
 // ---------- rendering ----------
 
 /// The request a template is rendered against. Body and query are parsed lazily, once.
+/// It is `Sync`, so one context can live across the awaits of a request.
 pub struct Ctx<'a> {
     pub method: &'a str,
     pub path: &'a str,
@@ -281,8 +282,8 @@ pub struct Ctx<'a> {
     pub params: &'a [(String, String)],
     pub headers: &'a HeaderMap,
     pub body: &'a [u8],
-    body_value: OnceCell<Option<Value>>,
-    query_pairs: OnceCell<Vec<(String, String)>>,
+    body_value: OnceLock<Option<Value>>,
+    query_pairs: OnceLock<Vec<(String, String)>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -294,7 +295,7 @@ impl<'a> Ctx<'a> {
         headers: &'a HeaderMap,
         body: &'a [u8],
     ) -> Self {
-        Self { method, path, query, params, headers, body, body_value: OnceCell::new(), query_pairs: OnceCell::new() }
+        Self { method, path, query, params, headers, body, body_value: OnceLock::new(), query_pairs: OnceLock::new() }
     }
 
     /// The body as JSON; a form-encoded body becomes an object of strings.

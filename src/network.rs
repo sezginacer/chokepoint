@@ -1,13 +1,12 @@
 //! Network faults: closing the connection, cutting a body short, and slow bodies.
 
 use crate::config::Network;
-use crate::sim::Metrics;
+use crate::metrics::{Metrics, NetFault};
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderValue, header};
 use axum::response::Response;
 use futures_util::stream;
 use std::io;
-use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 /// Ticks per second when throttling: small enough to look smooth, large enough to be cheap.
@@ -31,7 +30,7 @@ pub async fn shape(resp: Response, net: &Network, m: &Metrics) -> Response {
     if reset {
         // The body fails before its first byte, so the server closes the connection
         // without sending a response: the client sees an empty reply.
-        m.network_reset.fetch_add(1, SeqCst);
+        m.fault(NetFault::Reset);
         let err = stream::once(async { Err::<Bytes, _>(broken(io::ErrorKind::ConnectionReset, "injected reset")) });
         return Response::new(Body::from_stream(err));
     }
@@ -43,14 +42,14 @@ pub async fn shape(resp: Response, net: &Network, m: &Metrics) -> Response {
     parts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
 
     let send = if truncate {
-        m.network_truncated.fetch_add(1, SeqCst);
+        m.fault(NetFault::Truncated);
         bytes.slice(..bytes.len() / 2)
     } else {
         bytes
     };
     let bps = net.bytes_per_sec;
     if bps > 0 {
-        m.network_throttled.fetch_add(1, SeqCst);
+        m.fault(NetFault::Throttled);
     }
     let chunks = chunked(send, bps);
     let body = stream::unfold((chunks.into_iter(), truncate), move |(mut it, cut)| async move {

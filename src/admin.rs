@@ -1,0 +1,109 @@
+//! The admin API: config changes, stats, metrics and timeline control.
+
+use crate::config::Config;
+use crate::service::error;
+use crate::{AppState, load_file, timeline};
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
+
+type St = State<Arc<AppState>>;
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/__admin/config", get(get_config).put(put_config).patch(patch_config))
+        .route("/__admin/reload", post(reload_config))
+        .route("/__admin/stats", get(stats))
+        .route("/__admin/timeline", get(timeline_status))
+        .route("/__admin/timeline/start", post(timeline_start))
+        .route("/__admin/timeline/stop", post(timeline_stop))
+        .route("/metrics", get(metrics))
+}
+
+fn bad_request(msg: String) -> Response {
+    error(StatusCode::BAD_REQUEST, &msg)
+}
+
+/// The new config, or why it was refused.
+fn reply(result: Result<Arc<Config>, String>) -> Response {
+    match result {
+        Ok(c) => Json(&*c).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn get_config(State(st): St) -> Response {
+    Json(&**st.cfg.load()).into_response()
+}
+
+/// Replaces the whole config. Accepts JSON or YAML.
+async fn put_config(State(st): St, body: Bytes) -> Response {
+    let new = serde_yaml::from_slice::<Config>(&body).map_err(|e| e.to_string()).and_then(Config::validate);
+    reply(new.and_then(|c| st.change("replaced", |_| Ok(c))))
+}
+
+/// Changes only the given fields, e.g. {"capacity":{"max_concurrency":20}}. Accepts JSON or YAML.
+async fn patch_config(State(st): St, body: Bytes) -> Response {
+    let patch: serde_json::Value = match serde_yaml::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return bad_request(e.to_string()),
+    };
+    reply(st.change("patched", |current| current.patched(patch)))
+}
+
+async fn reload_config(State(st): St) -> Response {
+    let Some(path) = &st.config_path else {
+        return bad_request("started without a config file".into());
+    };
+    reply(st.change("reloaded", |_| load_file(path)))
+}
+
+async fn stats(State(st): St) -> Response {
+    let counters: serde_json::Map<_, _> = st.metrics.counters().map(|(k, v)| (k.to_string(), v.into())).collect();
+    let routes: serde_json::Map<_, _> = st
+        .cfg
+        .load()
+        .routes
+        .iter()
+        .filter(|r| r.has_limits())
+        .map(|r| {
+            let g = &r.state.gate;
+            (r.key(), serde_json::json!({ "in_flight": g.in_flight.load(SeqCst), "queued": g.queued.load(SeqCst) }))
+        })
+        .collect();
+    Json(serde_json::json!({
+        "in_flight": st.gate.in_flight.load(SeqCst),
+        "queued": st.gate.queued.load(SeqCst),
+        "requests": counters,
+        "network_faults": st.metrics.fault_counters().map(|(k, v)| (k.to_string(), serde_json::Value::from(v))).collect::<serde_json::Map<_, _>>(),
+        "routes": routes,
+    }))
+    .into_response()
+}
+
+async fn metrics(State(st): St) -> Response {
+    let body = st.metrics.render(&st.gate, &st.cfg.load(), timeline::gauges(&st));
+    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
+}
+
+async fn timeline_status(State(st): St) -> Response {
+    Json(timeline::status(&st)).into_response()
+}
+
+async fn timeline_start(State(st): St) -> Response {
+    if st.cfg.load().timeline.steps.is_empty() {
+        return bad_request("the current config has no timeline steps".into());
+    }
+    timeline::start(&st);
+    Json(timeline::status(&st)).into_response()
+}
+
+async fn timeline_stop(State(st): St) -> Response {
+    timeline::stop(&st);
+    Json(timeline::status(&st)).into_response()
+}

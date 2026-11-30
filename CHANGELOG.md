@@ -30,6 +30,17 @@ and the project uses [Semantic Versioning](https://semver.org/).
 ### Fixed
 - Response header values were never templated.
 
+### Changed
+- Code split by job: `service` (the simulated service), `admin` (admin API), `timeline`,
+  `response` (compiled responses and variant selection) and `metrics` (enum-based counters).
+- A request's template context is built once, so the body is parsed at most once.
+
+### Fixed
+- Two config changes at the same time (a timeline step and a PATCH, say) could each start
+  from the old config, so one of them was silently lost. Changes are now applied one at a time.
+- A timeline step that no longer applied was still reported as applied; it now shows as
+  skipped, with the reason, and is counted in `chokepoint_timeline_skipped_steps`.
+
 ## [0.1.0] - 2026-11-30
 
 ### Added

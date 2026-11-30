@@ -452,7 +452,7 @@ curl -X POST 127.0.0.1:8080/__admin/reload
 | `POST /__admin/reload` | Reloads the config file |
 | `GET /__admin/config` | Returns the current config |
 | `GET /__admin/stats` | Returns in-flight and queued requests, counters, network faults and the state of each route with its own limits |
-| `GET /__admin/timeline` | Shows the timeline: running, elapsed time, applied steps |
+| `GET /__admin/timeline` | Shows the timeline: running, elapsed time, and each step as pending, applied or skipped (with the reason) |
 | `POST /__admin/timeline/start` | Starts the timeline from zero, replacing a running one |
 | `POST /__admin/timeline/stop` | Stops the timeline; the config stays as it is |
 | `GET /metrics` | Prometheus metrics |
@@ -555,7 +555,7 @@ If that is below the incoming rate, the queue built up during an outage never dr
 | `chokepoint_config_*` | gauge | Current limits, so config changes show up on your graphs |
 | `chokepoint_route_in_flight{route}`, `chokepoint_route_queued{route}`, `chokepoint_route_config_max_concurrency{route}` | gauge | The same, for each route with its own limits. `route` is `METHOD /path` |
 | `chokepoint_network_faults_total{kind}` | counter | `reset` · `truncated` · `throttled` |
-| `chokepoint_timeline_running`, `chokepoint_timeline_applied_steps` | gauge | Timeline progress, to mark steps on your graphs |
+| `chokepoint_timeline_running`, `chokepoint_timeline_applied_steps`, `chokepoint_timeline_skipped_steps` | gauge | Timeline progress, to mark steps on your graphs |
 
 Put these next to your app's own metrics on one dashboard. That is where cause and effect become visible. [`deploy/prometheus.yml`](deploy/prometheus.yml) has a commented-out job for adding your app.
 
