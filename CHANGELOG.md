@@ -7,6 +7,8 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-01
+
 ### Security
 - The admin API (`/__admin/*`, `/metrics`) refuses requests from web pages: a request with
   an `Origin` header, or a `Sec-Fetch-Site` other than `none`, gets `403`. A page open in
@@ -104,7 +106,8 @@ The first release.
 - Dockerfile, Docker Compose setup with Prometheus, Makefile, CI with a coverage gate,
   and release binaries for Linux (static) and macOS.
 
-[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/sezginacer/chokepoint/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/sezginacer/chokepoint/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/sezginacer/chokepoint/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sezginacer/chokepoint/compare/v0.1.1...v0.2.0
