@@ -545,6 +545,8 @@ curl -X POST 127.0.0.1:8080/__admin/reload
 
 `PATCH` and `PUT` accept JSON or YAML. Invalid values, including misspelled field names, return `400` and leave the config unchanged. Changes are applied one at a time, so a `PATCH` and a timeline step that arrive together cannot overwrite each other.
 
+The admin endpoints refuse requests sent by web pages (any request with an `Origin` header, or a `Sec-Fetch-Site` other than `none`), so a page open in your browser cannot change the config. curl, scripts and Prometheus are not affected, and you can still open `/__admin/stats` by typing it into the address bar.
+
 ## ⏱️ Timeline
 
 For a test you want to repeat exactly, put the changes in the config instead of sending them by hand:
@@ -697,7 +699,7 @@ The dependencies chokepoint stands in for usually handle tens to hundreds of req
 - Network faults work at the HTTP level. Lower-level faults, such as packet loss or a slow TCP handshake, need a tool like [Toxiproxy](https://github.com/Shopify/toxiproxy) in front of chokepoint.
 - State lives in memory, in one process. Several instances behind a load balancer each have their own capacity and config; to simulate several pods, use [`pods`](#-several-pods-behind-a-load-balancer) in one process instead.
 - `chokepoint import` follows only local `$ref`s (`#/components/...`, `#/definitions/...`). A string `pattern` is not used to generate matching text; the value is a random string. `uniqueItems` is not enforced.
-- The admin API has no authentication. Run chokepoint on a private network only; see [SECURITY.md](SECURITY.md).
+- The admin API has no authentication; it only refuses requests from web pages. Run chokepoint on a private network only; see [SECURITY.md](SECURITY.md).
 
 ## 🤝 Contributing
 

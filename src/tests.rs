@@ -1010,3 +1010,34 @@ fn chosen_response_is_labelled_for_the_request_log() {
     assert_eq!(label(&none, r#"{"amount":5}"#), "responses[2]");
     assert_eq!(compiled.default.label, "default");
 }
+
+#[tokio::test(start_paused = true)]
+async fn admin_api_refuses_requests_from_web_pages() {
+    let st = state("capacity: { max_concurrency: 5 }");
+    let patch = r#"{"capacity":{"max_concurrency":1}}"#;
+    // A cross-site page (CSRF) and a rebound domain both send Origin or Sec-Fetch-Site.
+    for headers in [
+        &[("Origin", "https://evil.example")][..],
+        &[("Origin", "null")][..],
+        &[("Sec-Fetch-Site", "cross-site")][..],
+        &[("Sec-Fetch-Site", "same-origin"), ("Host", "rebound.example:8080")][..],
+    ] {
+        let r = call(&st, "PATCH", "/__admin/config", headers, patch).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{headers:?}");
+        assert_eq!(r.json()["error"], "the admin API does not accept requests from web pages");
+        assert_eq!(call(&st, "POST", "/__admin/timeline/stop", headers, "").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(call(&st, "GET", "/__admin/config", headers, "").await.status, StatusCode::FORBIDDEN);
+        assert_eq!(call(&st, "GET", "/metrics", headers, "").await.status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(st.cfg.load().capacity.max_concurrency, 5, "nothing was changed");
+
+    // A URL typed into the browser's address bar still works, and so do curl and scripts.
+    assert_eq!(call(&st, "GET", "/__admin/stats", &[("Sec-Fetch-Site", "none")], "").await.status, StatusCode::OK);
+    assert_eq!(call(&st, "PATCH", "/__admin/config", &[], patch).await.status, StatusCode::OK);
+    assert_eq!(st.cfg.load().capacity.max_concurrency, 1);
+
+    // Simulated routes are not affected: the system under test may well be a browser.
+    let r =
+        call(&st, "GET", "/anything", &[("Origin", "https://app.example"), ("Sec-Fetch-Site", "cross-site")], "").await;
+    assert_ne!(r.status, StatusCode::FORBIDDEN);
+}
