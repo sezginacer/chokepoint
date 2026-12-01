@@ -23,6 +23,22 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/__admin/timeline/start", post(timeline_start))
         .route("/__admin/timeline/stop", post(timeline_stop))
         .route("/metrics", get(metrics))
+        .route_layer(axum::middleware::from_fn(refuse_web_pages))
+}
+
+/// The admin API has no authentication, so a web page open in the browser of someone
+/// who can reach chokepoint must not be able to use it: a cross-site form or `fetch`
+/// (CSRF), or a page on a domain rebound to chokepoint's address (DNS rebinding).
+/// Browsers mark those requests with `Origin` or `Sec-Fetch-Site`; curl, scripts and
+/// Prometheus send neither. A URL typed into the address bar (`Sec-Fetch-Site: none`)
+/// still works, so the stats can be opened in a browser.
+async fn refuse_web_pages(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let h = req.headers();
+    let from_page = h.contains_key(header::ORIGIN) || h.get("sec-fetch-site").is_some_and(|v| v != "none");
+    if from_page {
+        return error(StatusCode::FORBIDDEN, "the admin API does not accept requests from web pages");
+    }
+    next.run(req).await
 }
 
 fn bad_request(msg: String) -> Response {
