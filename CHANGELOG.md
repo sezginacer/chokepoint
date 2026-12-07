@@ -7,6 +7,14 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-07
+
+### Security
+- serde_json 1.0.157 (from 1.0.154) fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650. The
+  second can overflow the stack when parsing untrusted JSON, and chokepoint parses request
+  bodies with it.
+- pin-project-lite 0.2.19 replaces the yanked 0.2.18.
+
 ## [0.3.2] - 2026-12-01
 
 ### Security
@@ -106,7 +114,8 @@ The first release.
 - Dockerfile, Docker Compose setup with Prometheus, Makefile, CI with a coverage gate,
   and release binaries for Linux (static) and macOS.
 
-[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/sezginacer/chokepoint/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/sezginacer/chokepoint/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/sezginacer/chokepoint/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/sezginacer/chokepoint/compare/v0.2.0...v0.3.0
