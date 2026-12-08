@@ -11,6 +11,8 @@ version may change the config format; such changes are listed here.
 - `-v`/`--version` prints the version. `-l`/`--listen host:port` and `-p`/`--port` override the
   config's `listen`. Before, `--version` was read as a config file name. Unknown options
   are now an error.
+- A route can have a `name`. Metrics, stats and the request log show it instead of
+  `METHOD /path when {...}`, which is long and escaped in Prometheus labels.
 - Homebrew: `brew install sezginacer/tap/chokepoint` (macOS and Linux), starting with 0.4.0.
   The release workflow updates the formula in the tap for each new version.
 

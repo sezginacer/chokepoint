@@ -1241,3 +1241,33 @@ fn command_line_arguments() {
         assert!(e.contains(msg), "{bad}: {e}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn route_names_label_metrics_and_stats() {
+    let st = state(
+        r#"
+        routes:
+          - name: register
+            path: /soap
+            when: { header.soapaction: { contains: '/Register"' } }
+          - path: /soap
+        "#,
+    );
+    call(&st, "POST", "/soap", &[("SOAPAction", r#""urn:x/Register""#)], "").await;
+    get(&st, "/soap").await;
+
+    let s = get(&st, "/__admin/stats").await.json();
+    assert_eq!(s["routes"]["register"]["requests"]["ok"], 1);
+    assert_eq!(s["routes"]["* /soap"]["requests"]["ok"], 1);
+    let m = get(&st, "/metrics").await.body;
+    assert!(m.lines().any(|l| l == r#"chokepoint_route_requests_total{route="register",outcome="ok"} 1"#), "{m}");
+
+    for (bad, err) in [
+        ("routes: [{ name: a, path: /x }, { name: a, path: /y }]", "route name 'a' is used by another route"),
+        ("routes: [{ name: '* /y', path: /x }, { path: /y }]", "route name '* /y' is used by another route"),
+        ("routes: [{ name: ' ', path: /x }]", "name must be non-empty"),
+    ] {
+        let e = yaml_serde::from_str::<Config>(bad).unwrap().validate().unwrap_err();
+        assert!(e.contains(err), "{bad}: {e}");
+    }
+}
