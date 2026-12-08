@@ -1,7 +1,7 @@
 //! The simulated service: route matching, limits, latency, faults and the response.
 
 use crate::AppState;
-use crate::config::{Abandoned, Route};
+use crate::config::{Abandoned, LogFormat, Route};
 use crate::metrics::{Metrics, NetFault, Outcome};
 use crate::response::CompiledResponse;
 use crate::sim::GateError;
@@ -24,7 +24,9 @@ pub async fn handle(
 ) -> Response {
     // Counts the request's outcome once, and writes its log line when it ends. A request
     // dropped before an outcome (the client went away) is counted as `client_gone`.
-    let log = st.cfg.load().log_requests.then(|| LogLine::new(&method, &uri));
+    let cfg = st.cfg.load();
+    let log = cfg.log_requests.then(|| LogLine::new(&method, &uri, cfg.log_format));
+    drop(cfg);
     let tally = Tally::new(&st.metrics, log);
     let resp = serve(&st, &method, &uri, &headers, &body, &tally).await;
     // A reset sends no status line at all.
@@ -293,10 +295,11 @@ pub struct LogLine {
     status: Option<u16>,
     queue_ms: Option<f64>,
     fault: Option<&'static str>,
+    style: LogFormat,
 }
 
 impl LogLine {
-    fn new(method: &Method, uri: &Uri) -> Self {
+    fn new(method: &Method, uri: &Uri, style: LogFormat) -> Self {
         let at_ms =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         Self {
@@ -311,12 +314,31 @@ impl LogLine {
             status: None,
             queue_ms: None,
             fault: None,
+            style,
         }
     }
 
     /// One line, `key=value` after the method and target; `-` for what does not apply.
     fn format(&self) -> String {
         let dash = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+        let total_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        if self.style == LogFormat::Json {
+            let round = |ms: f64| (ms * 10.0).round() / 10.0;
+            return serde_json::json!({
+                "time": crate::generators::iso_utc(self.at_ms),
+                "method": self.method,
+                "target": self.target,
+                "route": self.route,
+                "pod": self.pod,
+                "response": self.response,
+                "outcome": self.outcome,
+                "status": self.status,
+                "queue_ms": self.queue_ms.map(round),
+                "total_ms": round(total_ms),
+                "fault": self.fault,
+            })
+            .to_string();
+        }
         format!(
             "{} {} {} route={} pod={} response={} outcome={} status={} queue_ms={} total_ms={:.1} fault={}",
             crate::generators::iso_utc(self.at_ms),
@@ -328,7 +350,7 @@ impl LogLine {
             self.outcome,
             dash(self.status.map(|s| s.to_string())),
             dash(self.queue_ms.map(|q| format!("{q:.1}"))),
-            self.started.elapsed().as_secs_f64() * 1000.0,
+            total_ms,
             self.fault.unwrap_or("-"),
         )
     }
@@ -351,7 +373,7 @@ mod tests {
     #[test]
     fn log_line_format() {
         let uri: Uri = "/v1/orders/42?expand=items".parse().unwrap();
-        let mut l = LogLine::new(&Method::POST, &uri);
+        let mut l = LogLine::new(&Method::POST, &uri, LogFormat::Text);
         l.at_ms = 0;
         let empty = l.format();
         assert!(
@@ -375,5 +397,18 @@ mod tests {
             "{full}"
         );
         assert!(full.ends_with(" fault=truncated"), "{full}");
+
+        l.style = LogFormat::Json;
+        let mut v: serde_json::Value = serde_json::from_str(&l.format()).unwrap();
+        assert!(v["total_ms"].as_f64().unwrap() >= 0.0);
+        v.as_object_mut().unwrap().remove("total_ms");
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "time": "1970-01-01T00:00:00.000Z", "method": "POST", "target": "/v1/orders/42?expand=items",
+                "route": "POST /v1/orders/:id", "pod": 1, "response": "responses[0]", "outcome": "ok",
+                "status": 402, "queue_ms": 3.0, "fault": "truncated",
+            })
+        );
     }
 }

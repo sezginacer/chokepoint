@@ -29,6 +29,8 @@ pub struct Config {
     pub abandoned_requests: Abandoned,
     /// Print one line per request to stdout: route, pod, response, outcome, timings.
     pub log_requests: bool,
+    /// `text` (one readable line) or `json` (one JSON object per line).
+    pub log_format: LogFormat,
     pub routes: Vec<Route>,
     /// Config changes applied at set times after the timeline starts.
     pub timeline: Timeline,
@@ -47,6 +49,7 @@ impl Default for Config {
             pods: Pods::default(),
             abandoned_requests: Abandoned::Cancel,
             log_requests: false,
+            log_format: LogFormat::Text,
             routes: vec![],
             timeline: Timeline::default(),
         }
@@ -145,6 +148,15 @@ impl Default for Errors {
             hang_ms: 60_000,
         }
     }
+}
+
+/// How the request log writes a line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
 }
 
 /// What happens to a request whose client disconnects before the response.

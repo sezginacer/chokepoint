@@ -63,7 +63,7 @@ def poll(rows, stop):
 
 def run(policy):
     print(f"== {policy}", flush=True)
-    dep = subprocess.Popen([BIN, os.path.join(HERE, "config.yaml")], stdout=subprocess.DEVNULL)
+    dep = subprocess.Popen([BIN, os.path.join(HERE, "config.yaml")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         wait_ready()
         rows, stop = [], threading.Event()

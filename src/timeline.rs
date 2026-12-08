@@ -160,7 +160,7 @@ pub fn start(st: &Arc<AppState>) {
     }
     let started = Instant::now();
     let results = Arc::new(Mutex::new(vec![StepResult::Pending; steps.len()]));
-    println!("timeline started: {} steps", steps.len());
+    eprintln!("timeline started: {} steps", steps.len());
     let task = {
         let (st, steps, results) = (st.clone(), steps.clone(), results.clone());
         tokio::spawn(async move {
@@ -179,7 +179,7 @@ pub fn start(st: &Arc<AppState>) {
                     }
                 };
             }
-            println!("timeline finished");
+            eprintln!("timeline finished");
         })
     };
     *run = Run { task: Some(task), started: Some(started), steps, results };
@@ -188,7 +188,7 @@ pub fn start(st: &Arc<AppState>) {
 pub fn stop(st: &AppState) {
     if let Some(t) = st.timeline.lock().unwrap().task.take() {
         t.abort();
-        println!("timeline stopped");
+        eprintln!("timeline stopped");
     }
 }
 

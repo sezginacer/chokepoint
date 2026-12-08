@@ -20,6 +20,11 @@ version may change the config format; such changes are listed here.
   file, and is a template like `body`. Useful for WSDLs and other large or static bodies.
   Only config files may use it; the admin API refuses it, so it cannot be used to read
   files on the host.
+- `log_format: json` writes the request log as one JSON object per line.
+
+### Changed
+- Startup, config-change and timeline messages go to stderr, so stdout carries only the
+  request log and can be redirected to a file as it is.
 
 ### Fixed
 - A config changed at runtime (`PUT`, `PATCH`, reload, timeline) keeps the address

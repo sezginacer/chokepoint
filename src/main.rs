@@ -46,7 +46,7 @@ impl AppState {
         // The socket is bound once at startup; a new value would only be shown, never used.
         new.listen.clone_from(&current.listen);
         new.carry_over_route_state(&current);
-        println!(
+        eprintln!(
             "config {how}: max_concurrency={} queue_size={} queue_timeout_ms={} rate_limit_rps={} load_steps={} routes={}",
             new.capacity.max_concurrency,
             new.capacity.queue_size,
@@ -117,7 +117,7 @@ async fn main() {
         None => Config::default(),
     };
     let listen = cfg.listen.clone();
-    println!(
+    eprintln!(
         "chokepoint listening on {listen} | max_concurrency={} queue_size={} rate_limit_rps={} routes={}",
         cfg.capacity.max_concurrency,
         cfg.capacity.queue_size,
