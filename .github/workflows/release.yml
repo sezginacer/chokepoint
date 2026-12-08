@@ -137,3 +137,43 @@ jobs:
             --title "chokepoint $GITHUB_REF_NAME" \
             --notes-file notes.md \
             --verify-tag
+
+  homebrew:
+    name: update the Homebrew formula
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [check-version, release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Push Formula/chokepoint.rb to sezginacer/homebrew-tap
+        env:
+          # Deploy key with write access to the tap only.
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          mkdir -p ~/.ssh
+          install -m 600 /dev/null ~/.ssh/tap_key
+          printf '%s\n' "$TAP_DEPLOY_KEY" > ~/.ssh/tap_key
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/tap_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git clone --depth 1 git@github.com:sezginacer/homebrew-tap.git tap
+          packaging/homebrew-formula.sh "$VERSION" dist > tap/Formula/chokepoint.rb
+          cd tap
+          if git diff --quiet; then
+            echo "formula already at $VERSION"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -qam "chokepoint $VERSION"
+          # The Claude Watcher release pushes to the same tap; rebase if it got there first.
+          for attempt in 1 2 3; do
+            git push -q && exit 0
+            git pull -q --rebase
+          done
+          exit 1
