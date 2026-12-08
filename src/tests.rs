@@ -313,6 +313,12 @@ async fn patch_put_and_get_config() {
     let now = get(&st, "/__admin/config").await.json();
     assert_eq!(now["capacity"]["max_concurrency"], 100, "PUT resets what it does not mention");
     assert_eq!(now["routes"][0]["path"], "/b");
+
+    // A whole config file can be PUT as is: its listen address is ignored, not shown as if it applied.
+    let r = call(&st, "PUT", "/__admin/config", &[], "listen: 10.0.0.1:9999\nroutes: [{ path: /c }]").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["listen"], "0.0.0.0:8080");
+    assert_eq!(r.json()["routes"][0]["path"], "/c");
 }
 
 #[tokio::test(start_paused = true)]

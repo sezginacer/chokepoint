@@ -323,7 +323,7 @@ routes:
 
 Response bodies and header values are templates; see [Response templates](#-response-templates).
 
-`listen` (default `0.0.0.0:8080`) is only read at startup.
+`listen` (default `0.0.0.0:8080`) is only read at startup. A config changed at runtime keeps the address chokepoint is listening on, so a whole config file can be sent to `PUT /__admin/config` as it is.
 
 </details>
 

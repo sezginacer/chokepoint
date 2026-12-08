@@ -43,6 +43,8 @@ impl AppState {
         let _one_at_a_time = self.change_lock.lock().unwrap();
         let current = self.cfg.load_full();
         let mut new = next(&current)?;
+        // The socket is bound once at startup; a new value would only be shown, never used.
+        new.listen.clone_from(&current.listen);
         new.carry_over_route_state(&current);
         println!(
             "config {how}: max_concurrency={} queue_size={} queue_timeout_ms={} rate_limit_rps={} load_steps={} routes={}",
