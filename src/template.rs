@@ -67,6 +67,8 @@ enum Filter {
     Upper,
     Lower,
     Default(Value),
+    /// The first capture group of a regex (or the whole match), else missing.
+    Capture(regex::Regex),
 }
 
 // ---------- compiling ----------
@@ -236,7 +238,16 @@ fn parse_filter(s: &str) -> Result<Filter, String> {
         ("lower", None) => Ok(Filter::Lower),
         ("default", Some(a)) => parse_literal(a).map(Filter::Default),
         ("default", None) => Err("default needs a value, e.g. default:0 or default:\"n/a\"".into()),
-        _ => Err(format!("unknown filter '{s}'. Use json, raw, upper, lower or default:<value>")),
+        ("capture", Some(a)) => match parse_literal(a) {
+            Ok(Value::String(re)) => regex::RegexBuilder::new(&re)
+                .size_limit(1 << 20)
+                .build()
+                .map(Filter::Capture)
+                .map_err(|e| format!("capture: {e}")),
+            _ => Err("capture needs a quoted regex, e.g. capture:'<Id>(.*?)</Id>'".into()),
+        },
+        ("capture", None) => Err("capture needs a quoted regex, e.g. capture:'<Id>(.*?)</Id>'".into()),
+        _ => Err(format!("unknown filter '{s}'. Use json, raw, upper, lower, default:<value> or capture:'<regex>'")),
     }
 }
 
@@ -284,6 +295,8 @@ pub struct Ctx<'a> {
     pub body: &'a [u8],
     body_value: OnceLock<Option<Value>>,
     query_pairs: OnceLock<Vec<(String, String)>>,
+    /// Every random draw for this request: variant, latency, faults, generators.
+    rng: std::sync::Mutex<rand::rngs::StdRng>,
 }
 
 impl<'a> Ctx<'a> {
@@ -295,7 +308,39 @@ impl<'a> Ctx<'a> {
         headers: &'a HeaderMap,
         body: &'a [u8],
     ) -> Self {
-        Self { method, path, query, params, headers, body, body_value: OnceLock::new(), query_pairs: OnceLock::new() }
+        use rand::SeedableRng;
+        let rng = std::sync::Mutex::new(rand::rngs::StdRng::from_rng(&mut rand::rng()));
+        Self {
+            method,
+            path,
+            query,
+            params,
+            headers,
+            body,
+            body_value: OnceLock::new(),
+            query_pairs: OnceLock::new(),
+            rng,
+        }
+    }
+
+    /// From now on, draws are the same for the same seed.
+    pub fn reseed(&self, seed: u64) {
+        use rand::SeedableRng;
+        *self.rng.lock().unwrap() = rand::rngs::StdRng::seed_from_u64(seed);
+    }
+
+    pub fn with_rng<T>(&self, f: impl FnOnce(&mut rand::rngs::StdRng) -> T) -> T {
+        f(&mut self.rng.lock().unwrap())
+    }
+
+    /// The same request with the path parameters of the route that matched; anything
+    /// already parsed is kept.
+    pub fn with_params<'b>(self, params: &'b [(String, String)]) -> Ctx<'b>
+    where
+        'a: 'b,
+    {
+        let ctx: Ctx<'b> = self;
+        Ctx { params, ..ctx }
     }
 
     /// The body as JSON; a form-encoded body becomes an object of strings.
@@ -365,7 +410,7 @@ impl Source {
             Source::Method => s(ctx.method),
             Source::Path => s(ctx.path),
             Source::Query => s(ctx.query.unwrap_or("")),
-            Source::Gen(g) => Some(g.generate()),
+            Source::Gen(g) => Some(ctx.with_rng(|r| g.generate(r))),
             Source::BodyRaw => Some(Value::String(String::from_utf8_lossy(ctx.body).into_owned())),
             Source::PathParam(n) => ctx.params.iter().find(|(k, _)| k == n).and_then(|(_, v)| s(v)),
             Source::QueryParam(n) => ctx.query_param(n).and_then(s),
@@ -410,6 +455,15 @@ fn render_expr(src: &Source, filters: &[Filter], ctx: &Ctx, escape: Escape) -> S
                     *s = s.to_lowercase();
                 }
             }
+            Filter::Capture(re) => {
+                v = match &v {
+                    Some(Value::String(s)) => re
+                        .captures(s)
+                        .and_then(|c| c.get(1).or_else(|| c.get(0)))
+                        .map(|m| Value::String(m.as_str().to_string())),
+                    _ => None,
+                };
+            }
             Filter::Json => as_json = true,
             Filter::Raw => raw = true,
         }
@@ -441,6 +495,25 @@ mod tests {
 
     fn json(tpl: &str, body: &str) -> String {
         render(tpl, &[], body, None, Escape::Json)
+    }
+
+    #[test]
+    fn capture_filter() {
+        let soap = r#"<soap:Body><Register><Id>A-42</Id><Note>a "b"</Note></Register></soap:Body>"#;
+        let text = |tpl: &str| render(tpl, &[], soap, None, Escape::None);
+        assert_eq!(text("{{body | capture:'<Id>(.*?)</Id>'}}"), "A-42", "the first group");
+        assert_eq!(text("{{body | capture:'Reg(ister|ion)'}}"), "ister", "'|' inside quotes is part of the regex");
+        assert_eq!(text("{{body | capture:\"<Id>[^<]+\"}}"), "<Id>A-42", "no group: the whole match");
+        assert_eq!(text("{{body | capture:'<Missing>(.*)</Missing>' | default:'none'}}"), "none");
+        assert_eq!(
+            render("{{query.ref | capture:'^(\\d+)' | upper}}", &[], "", Some("ref=123abc"), Escape::None),
+            "123"
+        );
+        // In a JSON body the result is escaped like any string.
+        assert_eq!(json(r#"{"note":"{{body | capture:'<Note>(.*?)</Note>'}}"}"#, soap), r#"{"note":"a \"b\""}"#);
+        for bad in ["{{body | capture}}", "{{body | capture:<a>}}", "{{body | capture:'('}}"] {
+            assert!(Template::compile(bad, &[]).is_err(), "{bad}");
+        }
     }
 
     #[test]

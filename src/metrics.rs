@@ -5,9 +5,10 @@
 
 use crate::config::{Config, Route};
 use crate::sim::PodState;
+use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How a request ended. Every request is counted under exactly one outcome.
@@ -90,7 +91,7 @@ pub struct TimelineGauges {
 
 const BUCKETS_S: [f64; 15] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0];
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Histogram {
     buckets: [AtomicU64; 16], // last one is +Inf
     sum_us: AtomicU64,
@@ -106,15 +107,61 @@ impl Histogram {
 
     fn render(&self, name: &str, help: &str, out: &mut String) {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+        self.render_series(name, "", out);
+    }
+
+    /// The series lines only; `labels` is empty or like `route="GET /a",`.
+    fn render_series(&self, name: &str, labels: &str, out: &mut String) {
         let mut cum = 0;
         for (i, b) in BUCKETS_S.iter().enumerate() {
             cum += self.buckets[i].load(SeqCst);
-            let _ = writeln!(out, "{name}_bucket{{le=\"{b}\"}} {cum}");
+            let _ = writeln!(out, "{name}_bucket{{{labels}le=\"{b}\"}} {cum}");
         }
         cum += self.buckets[BUCKETS_S.len()].load(SeqCst);
-        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {cum}");
-        let _ = writeln!(out, "{name}_sum {}", self.sum_us.load(SeqCst) as f64 / 1e6);
-        let _ = writeln!(out, "{name}_count {cum}");
+        let _ = writeln!(out, "{name}_bucket{{{labels}le=\"+Inf\"}} {cum}");
+        let braces = |l: &str| if l.is_empty() { String::new() } else { format!("{{{}}}", l.trim_end_matches(',')) };
+        let _ = writeln!(out, "{name}_sum{} {}", braces(labels), self.sum_us.load(SeqCst) as f64 / 1e6);
+        let _ = writeln!(out, "{name}_count{} {cum}", braces(labels));
+    }
+}
+
+/// What happened to one route's requests. Lives in its `RouteState`, so it survives
+/// config changes that keep the route.
+#[derive(Debug, Default)]
+pub struct RouteStats {
+    outcomes: [AtomicU64; Outcome::ALL.len()],
+    /// Requests per chosen response (`default`, `responses[0]`, ...); bounded by the config.
+    responses: Mutex<BTreeMap<String, u64>>,
+    pub latency: Histogram,
+}
+
+impl RouteStats {
+    pub fn count(&self, o: Outcome) {
+        self.outcomes[o as usize].fetch_add(1, SeqCst);
+    }
+
+    pub fn chose(&self, label: &str) {
+        *self.responses.lock().unwrap().entry(label.to_string()).or_default() += 1;
+    }
+
+    /// Outcomes that happened at least once.
+    pub fn outcomes(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        Outcome::ALL.into_iter().map(|o| (o.name(), self.outcomes[o as usize].load(SeqCst))).filter(|(_, n)| *n > 0)
+    }
+
+    pub fn responses(&self) -> BTreeMap<String, u64> {
+        self.responses.lock().unwrap().clone()
+    }
+}
+
+/// A Prometheus label value: backslash, quote and newline escaped.
+fn label(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+impl Histogram {
+    fn is_empty(&self) -> bool {
+        self.buckets.iter().all(|b| b.load(SeqCst) == 0)
     }
 }
 
@@ -238,10 +285,48 @@ impl Metrics {
             for (name, help, value) in route_gauges {
                 let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
                 for r in &limited {
-                    let label = r.key().replace('\\', "\\\\").replace('"', "\\\"");
-                    let _ = writeln!(out, "{name}{{route=\"{label}\"}} {}", value(r));
+                    let _ = writeln!(out, "{name}{{route=\"{}\"}} {}", label(&r.key()), value(r));
                 }
             }
+        }
+
+        // Per route: series appear once the route has seen a request.
+        let _ = writeln!(
+            out,
+            "# HELP chokepoint_route_requests_total Requests by route and outcome.\n\
+             # TYPE chokepoint_route_requests_total counter"
+        );
+        for r in &cfg.routes {
+            for (o, n) in r.state.stats.outcomes() {
+                let _ = writeln!(
+                    out,
+                    "chokepoint_route_requests_total{{route=\"{}\",outcome=\"{o}\"}} {n}",
+                    label(&r.key())
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP chokepoint_route_responses_total Requests by route and the response chosen for them.\n\
+             # TYPE chokepoint_route_responses_total counter"
+        );
+        for r in &cfg.routes {
+            for (resp, n) in r.state.stats.responses() {
+                let _ = writeln!(
+                    out,
+                    "chokepoint_route_responses_total{{route=\"{}\",response=\"{}\"}} {n}",
+                    label(&r.key()),
+                    label(&resp)
+                );
+            }
+        }
+        let name = "chokepoint_route_response_seconds";
+        let _ = writeln!(
+            out,
+            "# HELP {name} Arrival to response by route, for requests that got a slot.\n# TYPE {name} histogram"
+        );
+        for r in cfg.routes.iter().filter(|r| !r.state.stats.latency.is_empty()) {
+            r.state.stats.latency.render_series(name, &format!("route=\"{}\",", label(&r.key())), &mut out);
         }
 
         self.latency.render(

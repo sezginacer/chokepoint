@@ -19,8 +19,8 @@ fn broken(kind: io::ErrorKind, msg: &'static str) -> io::Error {
 }
 
 /// Applies the network faults in `net` to a finished response, and says which one.
-pub async fn shape(resp: Response, net: &Network, m: &Metrics) -> (Response, Option<NetFault>) {
-    let roll: f64 = rand::random();
+/// `roll` is a random number in [0, 1) that picks the fault.
+pub async fn shape(resp: Response, net: &Network, m: &Metrics, roll: f64) -> (Response, Option<NetFault>) {
     let reset = roll < net.reset_rate;
     let truncate = !reset && roll < net.reset_rate + net.truncate_rate;
     if !reset && !truncate && net.bytes_per_sec == 0 {

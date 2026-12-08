@@ -86,10 +86,18 @@ async fn stats(State(st): St) -> Response {
         .load()
         .routes
         .iter()
-        .filter(|r| r.has_limits())
         .map(|r| {
-            let g = &r.state.gate;
-            (r.key(), serde_json::json!({ "in_flight": g.in_flight.load(SeqCst), "queued": g.queued.load(SeqCst) }))
+            let stats = &r.state.stats;
+            let mut v = serde_json::json!({
+                "requests": stats.outcomes().collect::<std::collections::BTreeMap<_, _>>(),
+                "responses": stats.responses(),
+            });
+            if r.has_limits() {
+                let g = &r.state.gate;
+                v["in_flight"] = g.in_flight.load(SeqCst).into();
+                v["queued"] = g.queued.load(SeqCst).into();
+            }
+            (r.key(), v)
         })
         .collect();
     let pods: Vec<_> = st

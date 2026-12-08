@@ -5,7 +5,7 @@ use super::*;
 use axum::body::to_bytes;
 use axum::body::{Body, Bytes};
 use axum::http::Request;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -84,8 +84,9 @@ fn route_matching() {
     .validate()
     .unwrap();
     let find = |m: &str, p: &str| {
-        service::match_route(&cfg.routes, &Method::from_bytes(m.as_bytes()).unwrap(), p)
-            .map(|(r, ps)| (r.path.clone(), ps))
+        let headers = HeaderMap::new();
+        let ctx = template::Ctx::new(m, p, None, &[], &headers, b"");
+        service::match_route(&cfg.routes, &ctx).map(|(r, ps)| (r.path.clone(), ps))
     };
 
     let (path, params) = find("post", "/orders/A%2042").unwrap();
@@ -313,6 +314,12 @@ async fn patch_put_and_get_config() {
     let now = get(&st, "/__admin/config").await.json();
     assert_eq!(now["capacity"]["max_concurrency"], 100, "PUT resets what it does not mention");
     assert_eq!(now["routes"][0]["path"], "/b");
+
+    // A whole config file can be PUT as is: its listen address is ignored, not shown as if it applied.
+    let r = call(&st, "PUT", "/__admin/config", &[], "listen: 10.0.0.1:9999\nroutes: [{ path: /c }]").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["listen"], "0.0.0.0:8080");
+    assert_eq!(r.json()["routes"][0]["path"], "/c");
 }
 
 #[tokio::test(start_paused = true)]
@@ -472,7 +479,7 @@ async fn route_limits_in_stats_and_metrics() {
     let s = get(&st, "/__admin/stats").await.json();
     assert_eq!(s["routes"]["* /pay"]["in_flight"], 1);
     assert_eq!(s["routes"]["* /search"]["queued"], 0);
-    assert!(s["routes"].get("* /other").is_none(), "routes without limits are not listed");
+    assert!(s["routes"]["* /other"].get("in_flight").is_none(), "routes without limits have no slot counts");
 
     let m = get(&st, "/metrics").await.body;
     assert!(m.contains("chokepoint_route_in_flight{route=\"* /pay\"} 1"), "{m}");
@@ -1040,4 +1047,172 @@ async fn admin_api_refuses_requests_from_web_pages() {
     let r =
         call(&st, "GET", "/anything", &[("Origin", "https://app.example"), ("Sec-Fetch-Site", "cross-site")], "").await;
     assert_ne!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(start_paused = true)]
+async fn routes_can_share_a_path_and_split_by_when() {
+    // SOAP style: every operation is a POST to the same address.
+    let st = state(
+        r#"
+        routes:
+          - path: /soap
+            when: { header.soapaction: Register }
+            body: register
+            rate_limit: { rps: 1, burst: 1 }
+          - path: /soap
+            when: { body: { matches: '<SendStart' } }
+            body: send-start
+            errors: { error_rate: 1, error_status: 503 }
+          - path: /soap
+            body: other
+        "#,
+    );
+    let soap = |action: &'static str, body: &'static str| {
+        let st = st.clone();
+        async move { call(&st, "POST", "/soap", &[("SOAPAction", action)], body).await }
+    };
+
+    let r = soap("Register", "<Register/>").await;
+    assert_eq!((r.status, r.body.as_str()), (StatusCode::OK, "register"));
+    assert_eq!(soap("Register", "").await.status, StatusCode::TOO_MANY_REQUESTS, "Register has its own rate limit");
+    assert_eq!(soap("Status", "").await.body, "other", "the others are not limited by it");
+    assert_eq!(
+        soap("SendStart", "<SendStart id='1'/>").await.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "only SendStart fails"
+    );
+    assert_eq!(soap("Status", "<Status/>").await.status, StatusCode::OK);
+
+    // Each route keeps its own state across config changes, keyed by its `when` too.
+    let keys: Vec<String> = st.cfg.load().routes.iter().map(config::Route::key).collect();
+    assert_eq!(keys[0], r#"* /soap when {"header.soapaction":"Register"}"#);
+    assert!(!Arc::ptr_eq(&st.cfg.load().routes[0].state, &st.cfg.load().routes[2].state));
+
+    let bad = "routes: [{ path: /orders/:id, when: { path.id: '1' } }]";
+    let e = yaml_serde::from_str::<Config>(bad).unwrap().validate().unwrap_err();
+    assert!(e.contains("cannot use path parameters"), "{e}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stats_and_metrics_per_route_and_response() {
+    let st = state(
+        r#"
+        routes:
+          - path: /soap
+            when: { header.soapaction: Register }
+            responses: [{ when: { query.fail: { exists: true } }, status: 500 }]
+            rate_limit: { rps: 1, burst: 2 }
+          - path: /other
+        "#,
+    );
+    let register = |q: &'static str| {
+        let st = st.clone();
+        async move { call(&st, "POST", q, &[("SOAPAction", "Register")], "").await.status }
+    };
+    assert_eq!(register("/soap").await, StatusCode::OK);
+    assert_eq!(register("/soap?fail").await, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(register("/soap").await, StatusCode::TOO_MANY_REQUESTS);
+    get(&st, "/other").await;
+
+    let key = r#"* /soap when {"header.soapaction":"Register"}"#;
+    let s = get(&st, "/__admin/stats").await.json();
+    assert_eq!(s["routes"][key]["requests"], serde_json::json!({ "ok": 2, "rejected_route_rate_limit": 1 }));
+    assert_eq!(s["routes"][key]["responses"], serde_json::json!({ "default": 1, "responses[0]": 1 }));
+    assert_eq!(s["routes"]["* /other"]["requests"]["ok"], 1, "routes without limits are listed too");
+
+    // The counters belong to the route, so they survive a config change that keeps it.
+    assert_eq!(call(&st, "PATCH", "/__admin/config", &[], r#"{"log_requests":true}"#).await.status, StatusCode::OK);
+    let m = get(&st, "/metrics").await.body;
+    let label = r#"route="* /soap when {\"header.soapaction\":\"Register\"}""#;
+    for line in [
+        format!("chokepoint_route_requests_total{{{label},outcome=\"ok\"}} 2"),
+        format!("chokepoint_route_requests_total{{{label},outcome=\"rejected_route_rate_limit\"}} 1"),
+        format!("chokepoint_route_responses_total{{{label},response=\"responses[0]\"}} 1"),
+        format!("chokepoint_route_response_seconds_count{{{label}}} 2"),
+        format!("chokepoint_route_response_seconds_bucket{{{label},le=\"+Inf\"}} 2"),
+        "chokepoint_route_requests_total{route=\"* /other\",outcome=\"ok\"} 1".to_string(),
+    ] {
+        assert!(m.lines().any(|l| l == line), "missing line: {line}\n{m}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn body_file_is_read_from_config_files_only() {
+    let dir = std::env::temp_dir().join(format!("chokepoint-body-file-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("wsdl")).unwrap();
+    std::fs::write(dir.join("wsdl/service.wsdl"), r#"<soap:address location="http://{{header.host}}/soap"/>"#).unwrap();
+    std::fs::write(dir.join("fault.xml"), "<Fault/>").unwrap();
+    let config = dir.join("config.yaml");
+    std::fs::write(
+        &config,
+        "routes:\n  - path: /soap\n    content_type: text/xml\n    body_file: wsdl/service.wsdl\n    \
+         responses: [{ when: { query.fail: { exists: true } }, body_file: fault.xml }]\n",
+    )
+    .unwrap();
+
+    let st = new_state(load_file(&config).unwrap(), Some(config.clone()));
+    let r = call(&st, "GET", "/soap?wsdl", &[("Host", "mock:8080")], "").await;
+    assert_eq!(r.body, r#"<soap:address location="http://mock:8080/soap"/>"#, "the file is a template");
+    assert_eq!(get(&st, "/soap?fail").await.body, "<Fault/>");
+    assert_eq!(call(&st, "POST", "/__admin/reload", &[], "").await.status, StatusCode::OK, "reload reads it again");
+
+    // The admin API has no authentication, so it must not be a way to read host files.
+    for change in [
+        ("PUT", "routes: [{ path: /x, body_file: /etc/hosts }]"),
+        ("PATCH", r#"{"routes":[{"path":"/x","body_file":"/etc/hosts"}]}"#),
+    ] {
+        let r = call(&st, change.0, "/__admin/config", &[], change.1).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", change.0);
+        assert!(r.body.contains("body_file can only be used in a config file"), "{}", r.body);
+    }
+
+    std::fs::remove_file(dir.join("fault.xml")).unwrap();
+    assert!(load_file(&config).unwrap_err().contains("fault.xml"), "a missing file is an error");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn random_key_and_seed_make_draws_repeatable() {
+    let config = r#"
+        seed: 7
+        routes:
+          - method: POST
+            path: /pay
+            random_key: '{{body.id}}'
+            body: '{"tx":"{{uuid}}","n":{{random.int(1, 1000000)}}}'
+            responses: [{ weight: 1 }, { weight: 1, status: 503 }]
+          - path: /any
+            body: '{{random.int(1, 1000000)}}'
+        "#;
+    let pay = |st: &Arc<AppState>, id: &str| {
+        let (st, body) = (st.clone(), format!(r#"{{"id":"{id}"}}"#));
+        async move {
+            let r = call(&st, "POST", "/pay", &[], &body).await;
+            format!("{} {}", r.status, r.body)
+        }
+    };
+
+    let st = state(config);
+    let first = pay(&st, "order-1").await;
+    for _ in 0..5 {
+        assert_eq!(pay(&st, "order-1").await, first, "a retry of the same order gets the same answer");
+    }
+    let others: std::collections::HashSet<String> =
+        futures_util::future::join_all((2..12).map(|i| pay(&st, &format!("order-{i}")))).await.into_iter().collect();
+    assert!(others.len() > 1, "other keys get other draws");
+
+    // Another run with the same seed: the same key gets the same answer; another seed, another.
+    assert_eq!(pay(&state(config), "order-1").await, first);
+    assert_ne!(pay(&state(&config.replace("seed: 7", "seed: 8")), "order-1").await, first);
+
+    // Without a random_key, the seed repeats a run sent one request at a time.
+    let run = |st: Arc<AppState>| async move {
+        let mut out = vec![];
+        for _ in 0..5 {
+            out.push(get(&st, "/any").await.body);
+        }
+        out
+    };
+    assert_eq!(run(state(config)).await, run(state(config)).await);
+    assert_ne!(run(state(&config.replace("seed: 7", ""))).await, run(state(&config.replace("seed: 7", ""))).await);
 }

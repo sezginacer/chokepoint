@@ -109,6 +109,8 @@ pub struct RouteState {
     pub gate: Arc<Gate>,
     pub bucket: TokenBucket,
     pub max_concurrency: AtomicUsize,
+    /// Requests, chosen responses and latency of this route.
+    pub stats: crate::metrics::RouteStats,
 }
 
 /// One simulated pod: its own slots and queue, and how many requests it was given.
@@ -169,26 +171,25 @@ impl TokenBucket {
 
 // ---------- latency ----------
 
-pub fn sample_ms(l: &Latency) -> f64 {
-    let mut rng = rand::rng();
+pub fn sample_ms<R: rand::Rng + ?Sized>(l: &Latency, rng: &mut R) -> f64 {
     let v = match *l {
         Latency::None => 0.0,
         Latency::Fixed { ms } => ms,
         Latency::Uniform { min_ms, max_ms } => {
             if max_ms > min_ms {
-                rand::RngExt::random_range(&mut rng, min_ms..=max_ms)
+                rand::RngExt::random_range(rng, min_ms..=max_ms)
             } else {
                 min_ms
             }
         }
         Latency::Normal { mean_ms, stddev_ms } => {
-            Normal::new(mean_ms, stddev_ms).map(|d| d.sample(&mut rng)).unwrap_or(mean_ms)
+            Normal::new(mean_ms, stddev_ms).map(|d| d.sample(rng)).unwrap_or(mean_ms)
         }
         Latency::Lognormal { median_ms, p99_ms } => {
             // p99 of a lognormal is exp(mu + 2.326 * sigma)
             let mu = median_ms.ln();
             let sigma = (p99_ms.ln() - mu) / 2.326_348;
-            LogNormal::new(mu, sigma).map(|d| d.sample(&mut rng)).unwrap_or(median_ms)
+            LogNormal::new(mu, sigma).map(|d| d.sample(rng)).unwrap_or(median_ms)
         }
     };
     v.max(0.0)
@@ -338,22 +339,26 @@ mod tests {
 
     #[test]
     fn latency_distributions() {
-        assert_eq!(sample_ms(&Latency::None), 0.0);
-        assert_eq!(sample_ms(&Latency::Fixed { ms: 7.0 }), 7.0);
-        assert_eq!(sample_ms(&Latency::Uniform { min_ms: 3.0, max_ms: 3.0 }), 3.0);
+        assert_eq!(sample_ms(&Latency::None, &mut rand::rng()), 0.0);
+        assert_eq!(sample_ms(&Latency::Fixed { ms: 7.0 }, &mut rand::rng()), 7.0);
+        assert_eq!(sample_ms(&Latency::Uniform { min_ms: 3.0, max_ms: 3.0 }, &mut rand::rng()), 3.0);
         for _ in 0..1000 {
-            let u = sample_ms(&Latency::Uniform { min_ms: 10.0, max_ms: 20.0 });
+            let u = sample_ms(&Latency::Uniform { min_ms: 10.0, max_ms: 20.0 }, &mut rand::rng());
             assert!((10.0..=20.0).contains(&u));
-            assert!(sample_ms(&Latency::Normal { mean_ms: 1.0, stddev_ms: 50.0 }) >= 0.0, "never negative");
+            assert!(
+                sample_ms(&Latency::Normal { mean_ms: 1.0, stddev_ms: 50.0 }, &mut rand::rng()) >= 0.0,
+                "never negative"
+            );
         }
 
-        let mut v: Vec<f64> =
-            (0..20_000).map(|_| sample_ms(&Latency::Lognormal { median_ms: 40.0, p99_ms: 250.0 })).collect();
+        let mut v: Vec<f64> = (0..20_000)
+            .map(|_| sample_ms(&Latency::Lognormal { median_ms: 40.0, p99_ms: 250.0 }, &mut rand::rng()))
+            .collect();
         v.sort_by(f64::total_cmp);
         let (median, p99) = (v[v.len() / 2], v[v.len() * 99 / 100]);
         assert!((34.0..46.0).contains(&median), "median {median}");
         assert!((190.0..320.0).contains(&p99), "p99 {p99}");
-        assert_eq!(sample_ms(&Latency::Lognormal { median_ms: 40.0, p99_ms: 40.0 }), 40.0);
+        assert_eq!(sample_ms(&Latency::Lognormal { median_ms: 40.0, p99_ms: 40.0 }, &mut rand::rng()), 40.0);
     }
 
     #[test]

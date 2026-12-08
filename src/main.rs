@@ -28,6 +28,8 @@ struct AppState {
     change_lock: Mutex<()>,
     /// One entry per pod; existing pods keep their state when the count changes.
     pods: ArcSwap<Vec<Arc<PodState>>>,
+    /// Numbers requests for `seed` when their route has no `random_key`.
+    seeded_requests: std::sync::atomic::AtomicU64,
     /// Round-robin position of the load balancer.
     next_pod: std::sync::atomic::AtomicUsize,
     bucket: TokenBucket,
@@ -43,8 +45,10 @@ impl AppState {
         let _one_at_a_time = self.change_lock.lock().unwrap();
         let current = self.cfg.load_full();
         let mut new = next(&current)?;
+        // The socket is bound once at startup; a new value would only be shown, never used.
+        new.listen.clone_from(&current.listen);
         new.carry_over_route_state(&current);
-        println!(
+        eprintln!(
             "config {how}: max_concurrency={} queue_size={} queue_timeout_ms={} rate_limit_rps={} load_steps={} routes={}",
             new.capacity.max_concurrency,
             new.capacity.queue_size,
@@ -90,7 +94,9 @@ impl AppState {
 
 fn load_file(path: &Path) -> Result<Config, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    yaml_serde::from_str::<Config>(&text).map_err(|e| format!("bad config: {e}"))?.validate()
+    let mut cfg = yaml_serde::from_str::<Config>(&text).map_err(|e| format!("bad config: {e}"))?;
+    cfg.read_body_files(path.parent().unwrap_or(Path::new(".")))?;
+    cfg.validate()
 }
 
 #[tokio::main]
@@ -113,7 +119,7 @@ async fn main() {
         None => Config::default(),
     };
     let listen = cfg.listen.clone();
-    println!(
+    eprintln!(
         "chokepoint listening on {listen} | max_concurrency={} queue_size={} rate_limit_rps={} routes={}",
         cfg.capacity.max_concurrency,
         cfg.capacity.queue_size,
@@ -189,6 +195,7 @@ fn new_state(cfg: Config, config_path: Option<PathBuf>) -> Arc<AppState> {
     Arc::new(AppState {
         pods: ArcSwap::from_pointee((0..cfg.pods.count).map(|_| Arc::default()).collect()),
         next_pod: Default::default(),
+        seeded_requests: Default::default(),
         cfg: ArcSwap::from_pointee(cfg),
         bucket: TokenBucket::default(),
         metrics: Metrics::default(),

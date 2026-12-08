@@ -29,6 +29,11 @@ pub struct Config {
     pub abandoned_requests: Abandoned,
     /// Print one line per request to stdout: route, pod, response, outcome, timings.
     pub log_requests: bool,
+    /// `text` (one readable line) or `json` (one JSON object per line).
+    pub log_format: LogFormat,
+    /// Makes random draws repeatable: with a route's `random_key`, across runs; without,
+    /// for requests sent one at a time.
+    pub seed: Option<u64>,
     pub routes: Vec<Route>,
     /// Config changes applied at set times after the timeline starts.
     pub timeline: Timeline,
@@ -47,6 +52,8 @@ impl Default for Config {
             pods: Pods::default(),
             abandoned_requests: Abandoned::Cancel,
             log_requests: false,
+            log_format: LogFormat::Text,
+            seed: None,
             routes: vec![],
             timeline: Timeline::default(),
         }
@@ -145,6 +152,15 @@ impl Default for Errors {
             hang_ms: 60_000,
         }
     }
+}
+
+/// How the request log writes a line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
 }
 
 /// What happens to a request whose client disconnects before the response.
@@ -272,6 +288,12 @@ pub struct Route {
     pub method: Option<String>,
     /// Segments: literal, `:name` (captured, usable as {{name}}), or a final `*`.
     pub path: String,
+    /// Conditions the request must also meet for this route to match, like a variant's
+    /// `when`. Lets several routes share a path, e.g. one per SOAP action.
+    pub when: Option<serde_json::Map<String, serde_json::Value>>,
+    /// A template, e.g. '{{body.orderId}}': requests with the same value get the same
+    /// variant, latency, faults and generated values.
+    pub random_key: Option<String>,
     pub status: u16,
     pub content_type: String,
     /// Header values are templates too (rendered without escaping; unsafe results are dropped).
@@ -279,6 +301,10 @@ pub struct Route {
     /// A template, see `template.rs`: {{path.id}}, {{query.page}}, {{header.x-tenant}},
     /// {{body.order.items[0].sku | json}}, {{body}}, {{method}}, {{now_ms}}, {{uuid}} ...
     pub body: String,
+    /// A file whose content replaces `body`, relative to the config file. Read when the
+    /// file is loaded; refused through the admin API, which must not read host files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_file: Option<String>,
     pub latency: Option<Latency>,
     pub errors: Option<Errors>,
     pub network: Option<Network>,
@@ -300,9 +326,14 @@ pub struct Route {
 }
 
 impl Route {
-    /// Identifies a route across config changes: method and path, e.g. `POST /v1/payments`.
+    /// Identifies a route across config changes: method, path and `when`, e.g.
+    /// `POST /v1/payments` or `POST /soap when {"header.soapaction":"Register"}`.
     pub fn key(&self) -> String {
-        format!("{} {}", self.method.as_deref().unwrap_or("*").to_ascii_uppercase(), self.path)
+        let method = self.method.as_deref().unwrap_or("*").to_ascii_uppercase();
+        match &self.when {
+            None => format!("{method} {}", self.path),
+            Some(w) => format!("{method} {} when {}", self.path, serde_json::Value::Object(w.clone())),
+        }
     }
 
     pub fn has_limits(&self) -> bool {
@@ -323,6 +354,9 @@ pub struct Variant {
     pub content_type: Option<String>,
     pub headers: HashMap<String, String>,
     pub body: Option<String>,
+    /// Like the route's `body_file`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_file: Option<String>,
     pub latency: Option<Latency>,
 }
 
@@ -331,10 +365,13 @@ impl Default for Route {
         Self {
             method: None,
             path: "/*".into(),
+            when: None,
+            random_key: None,
             status: 200,
             content_type: "application/json".into(),
             headers: HashMap::new(),
             body: "{}".into(),
+            body_file: None,
             latency: None,
             errors: None,
             network: None,
@@ -399,6 +436,9 @@ impl Config {
         check_network(&self.network)?;
         check_pods(&self.pods)?;
         for r in &mut self.routes {
+            if r.body_file.is_some() || r.responses.iter().any(|v| v.body_file.is_some()) {
+                return Err(format!("route {}: body_file can only be used in a config file", r.path));
+            }
             if !r.path.starts_with('/') {
                 return Err(format!("route path must start with '/': {}", r.path));
             }
@@ -436,6 +476,24 @@ impl Config {
 }
 
 impl Config {
+    /// Replaces every `body_file` with the file's content, `dir` being the config file's folder.
+    pub fn read_body_files(&mut self, dir: &std::path::Path) -> Result<(), String> {
+        let read = |f: &str| {
+            std::fs::read_to_string(dir.join(f)).map_err(|e| format!("body_file {}: {e}", dir.join(f).display()))
+        };
+        for r in &mut self.routes {
+            if let Some(f) = r.body_file.take() {
+                r.body = read(&f)?;
+            }
+            for v in &mut r.responses {
+                if let Some(f) = v.body_file.take() {
+                    v.body = Some(read(&f)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Gives each route the live state of the same route (same `key`) in `old`, so that
     /// in-flight counts, queues and rate-limit tokens survive a config change. New
     /// limits take effect at once, also for requests already waiting.

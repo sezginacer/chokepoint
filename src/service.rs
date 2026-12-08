@@ -1,7 +1,7 @@
 //! The simulated service: route matching, limits, latency, faults and the response.
 
 use crate::AppState;
-use crate::config::{Abandoned, Route};
+use crate::config::{Abandoned, LogFormat, Route};
 use crate::metrics::{Metrics, NetFault, Outcome};
 use crate::response::CompiledResponse;
 use crate::sim::GateError;
@@ -24,7 +24,9 @@ pub async fn handle(
 ) -> Response {
     // Counts the request's outcome once, and writes its log line when it ends. A request
     // dropped before an outcome (the client went away) is counted as `client_gone`.
-    let log = st.cfg.load().log_requests.then(|| LogLine::new(&method, &uri));
+    let cfg = st.cfg.load();
+    let log = cfg.log_requests.then(|| LogLine::new(&method, &uri, cfg.log_format));
+    drop(cfg);
     let tally = Tally::new(&st.metrics, log);
     let resp = serve(&st, &method, &uri, &headers, &body, &tally).await;
     // A reset sends no status line at all.
@@ -44,12 +46,15 @@ async fn serve(
     let cfg = st.cfg.load_full();
     let m = &st.metrics;
 
-    let Some((route, params)) = match_route(&cfg.routes, method, uri.path()) else {
+    // Parsed at most once, and only if a route's `when` or the response looks at the body.
+    let ctx = template::Ctx::new(method.as_str(), uri.path(), uri.query(), &[], headers, body);
+    let Some((route, params)) = match_route(&cfg.routes, &ctx) else {
         tally.count(Outcome::NotFound);
         return error(StatusCode::NOT_FOUND, "no route configured for this path");
     };
 
     tally.note(|l| l.route = Some(route.key()));
+    let _ = tally.route.set(route.state.clone());
 
     // Route limits first, then the service-wide ones: a route's own pool sits inside the service.
     let rs = route.state.clone();
@@ -95,8 +100,12 @@ async fn serve(
         return error(StatusCode::INTERNAL_SERVER_ERROR, "route was not compiled");
     };
     // Pick the response now: a variant may have its own latency.
-    let ctx = template::Ctx::new(method.as_str(), uri.path(), uri.query(), &params, headers, body);
+    let ctx = ctx.with_params(&params);
+    if let Some(seed) = request_seed(&cfg, route, compiled, &ctx, &st.seeded_requests) {
+        ctx.reseed(seed);
+    }
     let chosen = compiled.select(&ctx);
+    route.state.stats.chose(&chosen.label);
     tally.note(|l| l.response = Some(chosen.label.clone()));
 
     // A pod override wins: a sick pod is slow or faulty for every route it serves.
@@ -107,8 +116,12 @@ async fn serve(
         .or(route.latency.as_ref())
         .unwrap_or(&cfg.latency);
     let net = pod_override.and_then(|o| o.network.as_ref()).or(route.network.as_ref()).unwrap_or(&cfg.network);
-    let delay_ms = sim::sample_ms(latency) + sim::load_extra_ms(&cfg.load_curve, in_flight);
-    let roll: f64 = rand::random();
+    // Drawn in a fixed order, so a seeded request always gets the same ones.
+    let (sampled_ms, roll, net_roll) = ctx.with_rng(|r| {
+        use rand::RngExt;
+        (sim::sample_ms(latency, r), r.random::<f64>(), r.random::<f64>())
+    });
+    let delay_ms = sampled_ms + sim::load_extra_ms(&cfg.load_curve, in_flight);
 
     // A hung request keeps its slot for hang_ms instead of the latency, like a stuck worker.
     let hang = roll < errors.hang_rate;
@@ -140,16 +153,45 @@ async fn serve(
         build_response(chosen, &ctx)
     };
     m.latency.observe(arrived.elapsed());
-    let (resp, fault) = network::shape(resp, net, m).await;
+    rs.stats.latency.observe(arrived.elapsed());
+    let (resp, fault) = network::shape(resp, net, m, net_roll).await;
     tally.note(|l| l.fault = fault.map(NetFault::name));
     resp
 }
 
-pub fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Option<(&'a Route, Vec<(String, String)>)> {
-    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+/// The seed for this request's random draws: from its route's `random_key`, so the same key
+/// always gets the same variant, latency, faults and generated values; else from `seed` and
+/// the request's number, so a run sent one request at a time repeats; else none.
+fn request_seed(
+    cfg: &crate::config::Config,
+    route: &Route,
+    compiled: &crate::response::CompiledRoute,
+    ctx: &template::Ctx,
+    counter: &std::sync::atomic::AtomicU64,
+) -> Option<u64> {
+    if let Some(k) = &compiled.random_key {
+        let key = k.render(ctx, template::Escape::None);
+        return Some(fnv1a(&[&cfg.seed.unwrap_or(0).to_le_bytes(), route.key().as_bytes(), key.as_bytes()]));
+    }
+    cfg.seed.map(|s| fnv1a(&[&s.to_le_bytes(), &counter.fetch_add(1, SeqCst).to_le_bytes()]))
+}
+
+/// FNV-1a over the parts, with a separator: stable across builds, unlike `DefaultHasher`.
+fn fnv1a(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in parts.iter().flat_map(|p| p.iter().chain(&[0xff])) {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// The first route whose method, path and `when` fit the request, with its path parameters.
+pub fn match_route<'a>(routes: &'a [Route], ctx: &template::Ctx) -> Option<(&'a Route, Vec<(String, String)>)> {
+    let fits = |r: &Route| r.compiled.as_ref().is_none_or(|c| crate::matching::all_match(&c.when, ctx));
+    let segs: Vec<&str> = ctx.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     'routes: for r in routes {
         if let Some(m) = &r.method {
-            if m != "*" && !m.eq_ignore_ascii_case(method.as_str()) {
+            if m != "*" && !m.eq_ignore_ascii_case(ctx.method) {
                 continue;
             }
         }
@@ -157,7 +199,10 @@ pub fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Opti
         let mut params = Vec::new();
         for (i, p) in pat.iter().enumerate() {
             if *p == "*" && i == pat.len() - 1 {
-                return Some((r, params));
+                if fits(r) {
+                    return Some((r, params));
+                }
+                continue 'routes;
             }
             let Some(s) = segs.get(i) else { continue 'routes };
             if let Some(name) = p.strip_prefix(':') {
@@ -167,7 +212,7 @@ pub fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Opti
                 continue 'routes;
             }
         }
-        if pat.len() == segs.len() {
+        if pat.len() == segs.len() && fits(r) {
             return Some((r, params));
         }
     }
@@ -227,18 +272,23 @@ fn reject(tally: &Tally, scope: Scope, e: GateError, code: u16) -> Response {
 /// counted (and logged) as `client_gone`.
 struct Tally<'a> {
     metrics: &'a Metrics,
+    /// The matched route, whose own counters also get the outcome.
+    route: std::sync::OnceLock<Arc<sim::RouteState>>,
     counted: AtomicBool,
     log: Option<Mutex<LogLine>>,
 }
 
 impl<'a> Tally<'a> {
     fn new(metrics: &'a Metrics, log: Option<LogLine>) -> Self {
-        Self { metrics, counted: AtomicBool::new(false), log: log.map(Mutex::new) }
+        Self { metrics, route: Default::default(), counted: AtomicBool::new(false), log: log.map(Mutex::new) }
     }
 
     fn count(&self, o: Outcome) {
         if !self.counted.swap(true, SeqCst) {
             self.metrics.count(o);
+            if let Some(r) = self.route.get() {
+                r.stats.count(o);
+            }
             self.note(|l| l.outcome = o.name());
         }
     }
@@ -278,10 +328,11 @@ pub struct LogLine {
     status: Option<u16>,
     queue_ms: Option<f64>,
     fault: Option<&'static str>,
+    style: LogFormat,
 }
 
 impl LogLine {
-    fn new(method: &Method, uri: &Uri) -> Self {
+    fn new(method: &Method, uri: &Uri, style: LogFormat) -> Self {
         let at_ms =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         Self {
@@ -296,12 +347,31 @@ impl LogLine {
             status: None,
             queue_ms: None,
             fault: None,
+            style,
         }
     }
 
     /// One line, `key=value` after the method and target; `-` for what does not apply.
     fn format(&self) -> String {
         let dash = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+        let total_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        if self.style == LogFormat::Json {
+            let round = |ms: f64| (ms * 10.0).round() / 10.0;
+            return serde_json::json!({
+                "time": crate::generators::iso_utc(self.at_ms),
+                "method": self.method,
+                "target": self.target,
+                "route": self.route,
+                "pod": self.pod,
+                "response": self.response,
+                "outcome": self.outcome,
+                "status": self.status,
+                "queue_ms": self.queue_ms.map(round),
+                "total_ms": round(total_ms),
+                "fault": self.fault,
+            })
+            .to_string();
+        }
         format!(
             "{} {} {} route={} pod={} response={} outcome={} status={} queue_ms={} total_ms={:.1} fault={}",
             crate::generators::iso_utc(self.at_ms),
@@ -313,7 +383,7 @@ impl LogLine {
             self.outcome,
             dash(self.status.map(|s| s.to_string())),
             dash(self.queue_ms.map(|q| format!("{q:.1}"))),
-            self.started.elapsed().as_secs_f64() * 1000.0,
+            total_ms,
             self.fault.unwrap_or("-"),
         )
     }
@@ -336,7 +406,7 @@ mod tests {
     #[test]
     fn log_line_format() {
         let uri: Uri = "/v1/orders/42?expand=items".parse().unwrap();
-        let mut l = LogLine::new(&Method::POST, &uri);
+        let mut l = LogLine::new(&Method::POST, &uri, LogFormat::Text);
         l.at_ms = 0;
         let empty = l.format();
         assert!(
@@ -360,5 +430,18 @@ mod tests {
             "{full}"
         );
         assert!(full.ends_with(" fault=truncated"), "{full}");
+
+        l.style = LogFormat::Json;
+        let mut v: serde_json::Value = serde_json::from_str(&l.format()).unwrap();
+        assert!(v["total_ms"].as_f64().unwrap() >= 0.0);
+        v.as_object_mut().unwrap().remove("total_ms");
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "time": "1970-01-01T00:00:00.000Z", "method": "POST", "target": "/v1/orders/42?expand=items",
+                "route": "POST /v1/orders/:id", "pod": 1, "response": "responses[0]", "outcome": "ok",
+                "status": 402, "queue_ms": 3.0, "fault": "truncated",
+            })
+        );
     }
 }

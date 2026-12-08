@@ -310,20 +310,25 @@ routes:
 | `network` | `reset_rate`, `truncate_rate`, `bytes_per_sec` | `0`, `0`, `0` | [Network faults](#-network-faults) |
 | `pods` | `count`, `balancer`, `overrides[]` | `1`, `round_robin`, none | [Several pods](#-several-pods-behind-a-load-balancer). With more than one pod, `capacity` is per pod |
 | `log_requests` | `true` or `false` | `false` | One line per request on stdout; see [Request log](#-request-log) |
+| `log_format` | `text` or `json` | `text` | How each log line is written |
+| `seed` | integer | none | Makes random draws repeatable; see [Repeatable randomness](#repeatable-randomness) |
 | `abandoned_requests` | `cancel` or `finish` | `cancel` | What a worker does when its client disconnects: free the slot at once, or [finish the work](#what-a-worker-does-when-the-client-gives-up) |
 | `timeline` | `autostart`, `steps[]` (`at`, `patch` or `reset`) | `true`, empty | [Scheduled config changes](#%EF%B8%8F-timeline) |
 | `routes[]` | `method` | any | HTTP method, or `*` |
 | | `path` | `/*` | `:name` captures a segment; a trailing `*` matches the rest |
+| | `when` | none | Conditions the request must also meet, as in [variants](#-response-variants). Routes are tried in order, so several can share a path; see [One address, many operations](#one-address-many-operations) |
+| | `random_key` | none | A template such as `'{{body.orderId}}'`: requests with the same value get the same random draws; see [Repeatable randomness](#repeatable-randomness) |
 | | `status`, `content_type` | `200`, `application/json` | The response status and type. A `json` content type turns on JSON escaping in templates |
 | | `headers`, `body` | none, `{}` | [Templates](#-response-templates) |
+| | `body_file` | none | A file whose content is the body, also a template. The path is relative to the config file. Read at startup and on reload; `PUT` and `PATCH` refuse it, so the unauthenticated admin API cannot read files |
 | | `echo_headers` | none | Request headers copied to the response when present |
-| | `responses[]` | none | [Variants](#-response-variants): `when` or `weight`, plus any of `status`, `content_type`, `headers`, `body`, `latency` |
+| | `responses[]` | none | [Variants](#-response-variants): `when` or `weight`, plus any of `status`, `content_type`, `headers`, `body`, `body_file`, `latency` |
 | | `latency`, `errors`, `network` | global | Per-route overrides |
 | | `capacity`, `rate_limit` | none | The route's own limits, checked before the service-wide ones. See [Per-route limits](#-per-route-limits) |
 
 Response bodies and header values are templates; see [Response templates](#-response-templates).
 
-`listen` (default `0.0.0.0:8080`) is only read at startup.
+`listen` (default `0.0.0.0:8080`) is only read at startup. A config changed at runtime keeps the address chokepoint is listening on, so a whole config file can be sent to `PUT /__admin/config` as it is.
 
 </details>
 
@@ -372,6 +377,7 @@ An expression is `{{ source | filter | filter }}`.
 | `json` | Writes a complete JSON value: strings quoted, objects and arrays as JSON, a missing value as `null`. **Use it outside quotes** |
 | `default:<value>` | Used when the value is missing, `null` or empty. The value is `'text'`, `"text"`, a number, `true`, `false` or `null` |
 | `upper`, `lower` | Changes the case of a string |
+| `capture:'<regex>'` | The regex's first group, or the whole match if it has none; missing if it does not match. Reads values out of XML or text bodies: `{{body \| capture:'<OrderId>(.*?)</OrderId>'}}`. Quote the regex; it cannot contain `}}` |
 | `raw` | Turns off JSON escaping for this value |
 
 A missing value renders as an empty string, or as `null` with `json`. Numbers, booleans, objects and arrays render as JSON in any case.
@@ -402,6 +408,26 @@ body: >-
 | `rand`, `now_ms` | Older forms of `random.hex(16)` and `now.ms` | |
 
 Numbers and booleans render bare, so put them outside quotes. Strings render escaped, so put them inside quotes or add `| json`. Length is capped at 4096 and `random.pick` at 256 values.
+
+#### Repeatable randomness
+
+Each request draws its random values in a fixed order: the weighted variant, the latency, the injected error or hang, the network fault, then the generators in the response. Two settings make those draws repeatable:
+
+```yaml
+seed: 42                                  # optional; the same seed gives the same draws in every run
+routes:
+  - method: POST
+    path: /v1/payments
+    random_key: '{{body.orderId}}'        # the same order always gets the same answer
+    body: '{"paymentId":"{{uuid}}"}'
+    responses:
+      - { weight: 95 }
+      - { weight: 5, status: 503 }
+```
+
+- With `random_key`, requests whose key renders the same get the same variant, latency, faults and generated values, such as the `paymentId` above. A client that retries an order sees the same outcome, which is what idempotency tests need. Without `seed`, the mapping from key to outcome is fixed for the run; with `seed`, for every run.
+- With only `seed`, requests are numbered as they arrive and each number gets fixed draws. A run that sends one request at a time repeats exactly; with concurrent requests, the arrival order, and so the draws each request gets, can differ.
+- `seq` and `now.*` are counters and clocks, not random, so they are not affected. Neither is the `random` pod balancer.
 
 > [!IMPORTANT]
 > **Templates are safe by design.**
@@ -476,7 +502,37 @@ A request to a limited route passes the route's rate limit, then the service-wid
 
 Route rejections use the route's own `reject_status` and `status`, and are counted separately (`rejected_route_*`), so you can tell which limit was hit.
 
-Route counters survive config changes: a `PATCH` keeps the in-flight count, queue and rate-limit tokens of every route with the same method and path. Raising a route's `max_concurrency` lets its waiting requests in at once.
+Route counters survive config changes: a `PATCH` keeps the in-flight count, queue and rate-limit tokens of every route with the same method, path and `when`. Raising a route's `max_concurrency` lets its waiting requests in at once.
+
+### One address, many operations
+
+Some services take every call at one address: a SOAP endpoint tells operations apart by the `SOAPAction` header or the body, and a JSON-RPC one by the method in the body. Give each operation its own route with a `when`. Routes are tried in order, and the first whose method, path and `when` all fit takes the request, so each operation gets its own limits, faults and variants:
+
+```yaml
+routes:
+  - path: /soap
+    when: { header.soapaction: Register }
+    rate_limit: { rps: 1, burst: 1, status: 500 }  # the provider's quota: one call per second
+    responses:
+      - { weight: 98 }
+      - { weight: 2, status: 500, body: '<Fault>busy</Fault>' }
+  - path: /soap
+    when: { body: { matches: '<SendStart' } }      # the raw body, for XML
+    errors: { hang_rate: 1, hang_ms: 30000 }       # only this operation hangs
+  - path: /soap                                    # everything else
+```
+
+A route's `when` uses the same matchers as a variant's, except `path.<name>`: path parameters belong to the route that matched, so use them in a variant's `when`.
+
+To serve the WSDL that SOAP clients fetch with `?wsdl`, put it in a file next to the config. The file is a template, so the service address in it can follow the host the client used:
+
+```yaml
+  - method: GET
+    path: /soap
+    when: { query.wsdl: { exists: true } }  # query names are case-sensitive: use the client's ?wsdl or ?WSDL
+    content_type: text/xml
+    body_file: wsdl/service.wsdl        # <soap:address location="http://{{header.host}}/soap"/>
+```
 
 ## 🧱 Several pods behind a load balancer
 
@@ -537,7 +593,7 @@ curl -X POST 127.0.0.1:8080/__admin/reload
 | `PUT /__admin/config` | Replaces the whole config |
 | `POST /__admin/reload` | Reloads the config file |
 | `GET /__admin/config` | Returns the current config |
-| `GET /__admin/stats` | Returns in-flight and queued requests, counters, network faults and the state of each route with its own limits |
+| `GET /__admin/stats` | Returns in-flight and queued requests, counters, network faults, and for each route its requests by outcome, the responses chosen, and its slots and queue if it has its own limits |
 | `GET /__admin/timeline` | Shows the timeline: running, elapsed time, and each step as pending, applied or skipped (with the reason) |
 | `POST /__admin/timeline/start` | Starts the timeline from zero, replacing a running one |
 | `POST /__admin/timeline/stop` | Stops the timeline; the config stays as it is |
@@ -651,6 +707,12 @@ With `log_requests: true`, chokepoint prints one line per request when it ends:
 
 `route` is the matched route, `pod` the pod that served it (with more than one), `response` the route's own response or the variant used (`responses[0]`, …), `outcome` the same names as the metrics, `queue_ms` the wait for a slot, `fault` a network fault. The time is when the request arrived. `-` means it did not apply: a reset sends no status, a rejected request got no pod. It costs some throughput, so keep it for debugging and demos.
 
+With `log_format: json`, each line is a JSON object with the same fields, `null` where the text shows `-`, ready for `jq` or a log pipeline. Only the request log goes to stdout (other messages go to stderr), so to keep it in a file, redirect stdout: `chokepoint config.yaml > requests.log`.
+
+```json
+{"time":"2026-11-30T19:35:36.290Z","method":"GET","target":"/v1/legacy","route":"GET /v1/legacy","pod":1,"response":"default","outcome":"ok","status":null,"queue_ms":0.0,"total_ms":47.6,"fault":"reset"}
+```
+
 **A guided tour.** [`examples/tour`](examples/tour) has a server config that uses every feature and a Python script (standard library only) that tries each one and prints every request and response:
 
 ```bash
@@ -669,9 +731,14 @@ python3 examples/tour/tour.py                              # another: the reques
 | `chokepoint_response_seconds` | histogram | Arrival to response, for requests that got a slot |
 | `chokepoint_queue_wait_seconds` | histogram | Time spent waiting for a slot |
 | `chokepoint_config_*` | gauge | Current limits, so config changes show up on your graphs |
-| `chokepoint_route_in_flight{route}`, `chokepoint_route_queued{route}`, `chokepoint_route_config_max_concurrency{route}` | gauge | The same, for each route with its own limits. `route` is `METHOD /path` |
+| `chokepoint_route_requests_total{route,outcome}` | counter | Requests per route and outcome. `route` is `METHOD /path`, plus `when {...}` for a route with its own `when` |
+| `chokepoint_route_responses_total{route,response}` | counter | Which response answered: `default` or `responses[<i>]`, the variant's position |
+| `chokepoint_route_response_seconds{route}` | histogram | Arrival to response per route, for requests that got a slot |
+| `chokepoint_route_in_flight{route}`, `chokepoint_route_queued{route}`, `chokepoint_route_config_max_concurrency{route}` | gauge | Slots and queue of each route with its own limits |
 | `chokepoint_network_faults_total{kind}` | counter | `reset` · `truncated` · `throttled` |
 | `chokepoint_timeline_running`, `chokepoint_timeline_applied_steps`, `chokepoint_timeline_skipped_steps` | gauge | Timeline progress, to mark steps on your graphs |
+
+Per-route series appear once the route has had a request, and keep counting across config changes that keep the route. For requests per second, use `rate(chokepoint_route_requests_total[1m])`. To see short peaks, scrape often and use a short window, such as `[5s]` with the 1-second scrape in [`deploy/prometheus.yml`](deploy/prometheus.yml).
 
 Put these next to your app's own metrics on one dashboard. That is where cause and effect become visible. [`deploy/prometheus.yml`](deploy/prometheus.yml) has a commented-out job for adding your app.
 

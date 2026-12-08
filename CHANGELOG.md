@@ -7,6 +7,38 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
+### Added
+- A route can have its own `when`, so several routes can share a path, for example one per
+  SOAP action or JSON-RPC method. Each gets its own rate limit, capacity, errors, network
+  faults and weighted variants. A route's identity (for carried-over counters, the request
+  log and metrics) now includes its `when`.
+- Per-route metrics: `chokepoint_route_requests_total{route,outcome}`,
+  `chokepoint_route_responses_total{route,response}` (which variant answered) and the
+  `chokepoint_route_response_seconds{route}` histogram. `/__admin/stats` lists every route
+  with the same counts; before, it listed only routes with their own limits.
+- `body_file` on a route or variant: the body comes from a file, relative to the config
+  file, and is a template like `body`. Useful for WSDLs and other large or static bodies.
+  Only config files may use it; the admin API refuses it, so it cannot be used to read
+  files on the host.
+- `log_format: json` writes the request log as one JSON object per line.
+- Template filter `capture:'<regex>'` takes the first group of a regex match, so values can
+  be read from XML and other non-JSON bodies, e.g. a SOAP request's id.
+- Repeatable randomness. A route's `random_key` (a template such as `'{{body.orderId}}'`)
+  gives requests with the same key the same variant, latency, faults and generated values,
+  for idempotency tests. A global `seed` fixes those draws across runs, and without a
+  `random_key` repeats a run sent one request at a time.
+
+### Changed
+- Startup, config-change and timeline messages go to stderr, so stdout carries only the
+  request log and can be redirected to a file as it is.
+
+### Fixed
+- A config changed at runtime (`PUT`, `PATCH`, reload, timeline) keeps the address
+  chokepoint is listening on. Before, `PUT` with a different `listen` was accepted and shown
+  by `GET /__admin/config`, although the port never changed.
+
 ## [0.3.3] - 2026-12-07
 
 ### Security
@@ -114,7 +146,8 @@ The first release.
 - Dockerfile, Docker Compose setup with Prometheus, Makefile, CI with a coverage gate,
   and release binaries for Linux (static) and macOS.
 
-[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/sezginacer/chokepoint/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/sezginacer/chokepoint/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/sezginacer/chokepoint/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/sezginacer/chokepoint/compare/v0.3.0...v0.3.1
