@@ -558,7 +558,7 @@ curl -X POST 127.0.0.1:8080/__admin/reload
 | `PUT /__admin/config` | Replaces the whole config |
 | `POST /__admin/reload` | Reloads the config file |
 | `GET /__admin/config` | Returns the current config |
-| `GET /__admin/stats` | Returns in-flight and queued requests, counters, network faults and the state of each route with its own limits |
+| `GET /__admin/stats` | Returns in-flight and queued requests, counters, network faults, and for each route its requests by outcome, the responses chosen, and its slots and queue if it has its own limits |
 | `GET /__admin/timeline` | Shows the timeline: running, elapsed time, and each step as pending, applied or skipped (with the reason) |
 | `POST /__admin/timeline/start` | Starts the timeline from zero, replacing a running one |
 | `POST /__admin/timeline/stop` | Stops the timeline; the config stays as it is |
@@ -690,9 +690,14 @@ python3 examples/tour/tour.py                              # another: the reques
 | `chokepoint_response_seconds` | histogram | Arrival to response, for requests that got a slot |
 | `chokepoint_queue_wait_seconds` | histogram | Time spent waiting for a slot |
 | `chokepoint_config_*` | gauge | Current limits, so config changes show up on your graphs |
-| `chokepoint_route_in_flight{route}`, `chokepoint_route_queued{route}`, `chokepoint_route_config_max_concurrency{route}` | gauge | The same, for each route with its own limits. `route` is `METHOD /path` |
+| `chokepoint_route_requests_total{route,outcome}` | counter | Requests per route and outcome. `route` is `METHOD /path`, plus `when {...}` for a route with its own `when` |
+| `chokepoint_route_responses_total{route,response}` | counter | Which response answered: `default` or `responses[<i>]`, the variant's position |
+| `chokepoint_route_response_seconds{route}` | histogram | Arrival to response per route, for requests that got a slot |
+| `chokepoint_route_in_flight{route}`, `chokepoint_route_queued{route}`, `chokepoint_route_config_max_concurrency{route}` | gauge | Slots and queue of each route with its own limits |
 | `chokepoint_network_faults_total{kind}` | counter | `reset` · `truncated` · `throttled` |
 | `chokepoint_timeline_running`, `chokepoint_timeline_applied_steps`, `chokepoint_timeline_skipped_steps` | gauge | Timeline progress, to mark steps on your graphs |
+
+Per-route series appear once the route has had a request, and keep counting across config changes that keep the route. For requests per second, use `rate(chokepoint_route_requests_total[1m])`. To see short peaks, scrape often and use a short window, such as `[5s]` with the 1-second scrape in [`deploy/prometheus.yml`](deploy/prometheus.yml).
 
 Put these next to your app's own metrics on one dashboard. That is where cause and effect become visible. [`deploy/prometheus.yml`](deploy/prometheus.yml) has a commented-out job for adding your app.
 

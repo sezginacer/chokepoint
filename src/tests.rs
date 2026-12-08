@@ -479,7 +479,7 @@ async fn route_limits_in_stats_and_metrics() {
     let s = get(&st, "/__admin/stats").await.json();
     assert_eq!(s["routes"]["* /pay"]["in_flight"], 1);
     assert_eq!(s["routes"]["* /search"]["queued"], 0);
-    assert!(s["routes"].get("* /other").is_none(), "routes without limits are not listed");
+    assert!(s["routes"]["* /other"].get("in_flight").is_none(), "routes without limits have no slot counts");
 
     let m = get(&st, "/metrics").await.body;
     assert!(m.contains("chokepoint_route_in_flight{route=\"* /pay\"} 1"), "{m}");
@@ -1091,4 +1091,47 @@ async fn routes_can_share_a_path_and_split_by_when() {
     let bad = "routes: [{ path: /orders/:id, when: { path.id: '1' } }]";
     let e = yaml_serde::from_str::<Config>(bad).unwrap().validate().unwrap_err();
     assert!(e.contains("cannot use path parameters"), "{e}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stats_and_metrics_per_route_and_response() {
+    let st = state(
+        r#"
+        routes:
+          - path: /soap
+            when: { header.soapaction: Register }
+            responses: [{ when: { query.fail: { exists: true } }, status: 500 }]
+            rate_limit: { rps: 1, burst: 2 }
+          - path: /other
+        "#,
+    );
+    let register = |q: &'static str| {
+        let st = st.clone();
+        async move { call(&st, "POST", q, &[("SOAPAction", "Register")], "").await.status }
+    };
+    assert_eq!(register("/soap").await, StatusCode::OK);
+    assert_eq!(register("/soap?fail").await, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(register("/soap").await, StatusCode::TOO_MANY_REQUESTS);
+    get(&st, "/other").await;
+
+    let key = r#"* /soap when {"header.soapaction":"Register"}"#;
+    let s = get(&st, "/__admin/stats").await.json();
+    assert_eq!(s["routes"][key]["requests"], serde_json::json!({ "ok": 2, "rejected_route_rate_limit": 1 }));
+    assert_eq!(s["routes"][key]["responses"], serde_json::json!({ "default": 1, "responses[0]": 1 }));
+    assert_eq!(s["routes"]["* /other"]["requests"]["ok"], 1, "routes without limits are listed too");
+
+    // The counters belong to the route, so they survive a config change that keeps it.
+    assert_eq!(call(&st, "PATCH", "/__admin/config", &[], r#"{"log_requests":true}"#).await.status, StatusCode::OK);
+    let m = get(&st, "/metrics").await.body;
+    let label = r#"route="* /soap when {\"header.soapaction\":\"Register\"}""#;
+    for line in [
+        format!("chokepoint_route_requests_total{{{label},outcome=\"ok\"}} 2"),
+        format!("chokepoint_route_requests_total{{{label},outcome=\"rejected_route_rate_limit\"}} 1"),
+        format!("chokepoint_route_responses_total{{{label},response=\"responses[0]\"}} 1"),
+        format!("chokepoint_route_response_seconds_count{{{label}}} 2"),
+        format!("chokepoint_route_response_seconds_bucket{{{label},le=\"+Inf\"}} 2"),
+        "chokepoint_route_requests_total{route=\"* /other\",outcome=\"ok\"} 1".to_string(),
+    ] {
+        assert!(m.lines().any(|l| l == line), "missing line: {line}\n{m}");
+    }
 }

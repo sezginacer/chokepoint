@@ -52,6 +52,7 @@ async fn serve(
     };
 
     tally.note(|l| l.route = Some(route.key()));
+    let _ = tally.route.set(route.state.clone());
 
     // Route limits first, then the service-wide ones: a route's own pool sits inside the service.
     let rs = route.state.clone();
@@ -99,6 +100,7 @@ async fn serve(
     // Pick the response now: a variant may have its own latency.
     let ctx = ctx.with_params(&params);
     let chosen = compiled.select(&ctx);
+    route.state.stats.chose(&chosen.label);
     tally.note(|l| l.response = Some(chosen.label.clone()));
 
     // A pod override wins: a sick pod is slow or faulty for every route it serves.
@@ -142,6 +144,7 @@ async fn serve(
         build_response(chosen, &ctx)
     };
     m.latency.observe(arrived.elapsed());
+    rs.stats.latency.observe(arrived.elapsed());
     let (resp, fault) = network::shape(resp, net, m).await;
     tally.note(|l| l.fault = fault.map(NetFault::name));
     resp
@@ -234,18 +237,23 @@ fn reject(tally: &Tally, scope: Scope, e: GateError, code: u16) -> Response {
 /// counted (and logged) as `client_gone`.
 struct Tally<'a> {
     metrics: &'a Metrics,
+    /// The matched route, whose own counters also get the outcome.
+    route: std::sync::OnceLock<Arc<sim::RouteState>>,
     counted: AtomicBool,
     log: Option<Mutex<LogLine>>,
 }
 
 impl<'a> Tally<'a> {
     fn new(metrics: &'a Metrics, log: Option<LogLine>) -> Self {
-        Self { metrics, counted: AtomicBool::new(false), log: log.map(Mutex::new) }
+        Self { metrics, route: Default::default(), counted: AtomicBool::new(false), log: log.map(Mutex::new) }
     }
 
     fn count(&self, o: Outcome) {
         if !self.counted.swap(true, SeqCst) {
             self.metrics.count(o);
+            if let Some(r) = self.route.get() {
+                r.stats.count(o);
+            }
             self.note(|l| l.outcome = o.name());
         }
     }

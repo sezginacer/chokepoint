@@ -109,6 +109,8 @@ pub struct RouteState {
     pub gate: Arc<Gate>,
     pub bucket: TokenBucket,
     pub max_concurrency: AtomicUsize,
+    /// Requests, chosen responses and latency of this route.
+    pub stats: crate::metrics::RouteStats,
 }
 
 /// One simulated pod: its own slots and queue, and how many requests it was given.

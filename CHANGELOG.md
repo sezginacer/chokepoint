@@ -12,6 +12,10 @@ version may change the config format; such changes are listed here.
   SOAP action or JSON-RPC method. Each gets its own rate limit, capacity, errors, network
   faults and weighted variants. A route's identity (for carried-over counters, the request
   log and metrics) now includes its `when`.
+- Per-route metrics: `chokepoint_route_requests_total{route,outcome}`,
+  `chokepoint_route_responses_total{route,response}` (which variant answered) and the
+  `chokepoint_route_response_seconds{route}` histogram. `/__admin/stats` lists every route
+  with the same counts; before, it listed only routes with their own limits.
 
 ### Fixed
 - A config changed at runtime (`PUT`, `PATCH`, reload, timeline) keeps the address
