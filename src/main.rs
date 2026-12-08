@@ -154,12 +154,16 @@ async fn main() {
 const USAGE: &str = "chokepoint: simulates an external service for load testing
 
 Usage:
-  chokepoint [config.yaml] [-l host:port] [-p port] run the service; -l/--listen and
-                                                    -p/--port override the config's listen
-  chokepoint -v | --version                         print the version
-  chokepoint import <openapi.yaml> [-o out.yaml] [--force]
-                                                    write a config from an OpenAPI 3 spec;
-                                                    --force overwrites an existing file";
+  chokepoint [config.yaml] [options]     run the service (without a config: defaults, no routes)
+  chokepoint import <spec.yaml> [-o out.yaml] [--force]
+                                         write a config from an OpenAPI 3 or Swagger 2 spec;
+                                         --force overwrites an existing file
+
+Options:
+  -l, --listen <host:port>   address to listen on, instead of the config's listen
+  -p, --port <port>          port to listen on, keeping the host
+  -v, --version              print the version
+  -h, --help                 print this help";
 
 #[derive(Debug, PartialEq)]
 enum Cli {
