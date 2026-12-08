@@ -117,7 +117,13 @@ brew install sezginacer/tap/chokepoint
 chokepoint config.yaml
 ```
 
-To start from the example config, copy it: `cp "$(brew --prefix)/share/chokepoint/config.yaml" .`. The sample OpenAPI specs and the k6 scenario are in the same folder.
+To try it with the example config:
+
+```bash
+chokepoint "$(brew --prefix)/share/chokepoint/config.yaml"
+```
+
+The sample OpenAPI specs and the k6 scenario are in the same folder.
 
 **Or download a binary** from the [latest release](https://github.com/sezginacer/chokepoint/releases/latest). Each archive holds the `chokepoint` binary, this README, the example config, sample OpenAPI specs, the k6 scenario, and `THIRD_PARTY_LICENSES.txt` with the licenses of the open source crates built into the binary.
 
