@@ -102,22 +102,27 @@ fn load_file(path: &Path) -> Result<Config, String> {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("-h" | "--help") => {
-            println!("{USAGE}");
-            return;
-        }
-        Some("import") => std::process::exit(run_import(&args[1..])),
-        _ => {}
+    if args.first().map(String::as_str) == Some("import") {
+        std::process::exit(run_import(&args[1..]));
     }
-    let config_path = args.first().map(PathBuf::from);
-    let cfg = match &config_path {
+    let run = match parse_run_args(&args) {
+        Ok(Cli::Help) => return println!("{USAGE}"),
+        Ok(Cli::Version) => return println!("chokepoint {}", env!("CARGO_PKG_VERSION")),
+        Ok(Cli::Run(run)) => run,
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    let config_path = run.config;
+    let mut cfg = match &config_path {
         Some(p) => load_file(p).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1);
         }),
         None => Config::default(),
     };
+    cfg.listen = listen_address(&cfg.listen, run.host.as_deref(), run.port);
     let listen = cfg.listen.clone();
     eprintln!(
         "chokepoint listening on {listen} | max_concurrency={} queue_size={} rate_limit_rps={} routes={}",
@@ -143,10 +148,82 @@ async fn main() {
 const USAGE: &str = "chokepoint: simulates an external service for load testing
 
 Usage:
-  chokepoint [config.yaml]                          run the service
-  chokepoint import <openapi.yaml> [-o out.yaml] [--force]
-                                                    write a config from an OpenAPI 3 spec;
-                                                    --force overwrites an existing file";
+  chokepoint [config.yaml] [options]     run the service (without a config: defaults, no routes)
+  chokepoint import <spec.yaml> [-o out.yaml] [--force]
+                                         write a config from an OpenAPI 3 or Swagger 2 spec;
+                                         --force overwrites an existing file
+
+Options:
+      --host <host>          host to listen on, instead of the one in the config's listen
+  -p, --port <port>          port to listen on, instead of the one in the config's listen
+  -v, --version              print the version
+  -h, --help                 print this help";
+
+/// Host and port of an address; the port is missing for a host alone, and a bare IPv6
+/// address gets brackets.
+fn split_host_port(a: &str) -> (String, Option<String>) {
+    let host_only = a.ends_with(']') || !a.contains(':') || a.parse::<std::net::IpAddr>().is_ok();
+    match a.rsplit_once(':') {
+        Some((h, p)) if !host_only => (h.to_string(), Some(p.to_string())),
+        _ if a.contains(':') && !a.starts_with('[') => (format!("[{a}]"), None),
+        _ => (a.to_string(), None),
+    }
+}
+
+/// The address to bind: the config's `listen`, with `--host` and `--port` replacing its parts.
+fn listen_address(configured: &str, host: Option<&str>, port: Option<u16>) -> String {
+    let (configured_host, configured_port) = split_host_port(configured);
+    let host = host.map_or(configured_host, |h| split_host_port(h).0);
+    let port = port.map(|p| p.to_string()).or(configured_port).unwrap_or_else(|| "8080".into());
+    format!("{host}:{port}")
+}
+
+#[derive(Debug, PartialEq)]
+enum Cli {
+    Help,
+    Version,
+    Run(RunArgs),
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct RunArgs {
+    config: Option<PathBuf>,
+    host: Option<String>,
+    port: Option<u16>,
+}
+
+/// `chokepoint [config.yaml] [--host host] [-p port]`, `-h` or `-v`, flags in any order.
+fn parse_run_args(args: &[String]) -> Result<Cli, String> {
+    let mut run = RunArgs::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        let mut value =
+            |name: &str| inline.clone().or_else(|| it.next().cloned()).ok_or(format!("{name} needs a value"));
+        match flag {
+            "-h" | "--help" => return Ok(Cli::Help),
+            "-v" | "--version" => return Ok(Cli::Version),
+            "--host" => {
+                let h = value("--host")?;
+                if split_host_port(&h).1.is_some() {
+                    return Err(format!("--host takes a host without a port, got {h}; use --port for the port"));
+                }
+                run.host = Some(h);
+            }
+            "-p" | "--port" => {
+                let v = value("--port")?;
+                run.port = Some(v.parse().map_err(|_| format!("--port must be a number from 0 to 65535, got {v}"))?);
+            }
+            f if f.starts_with('-') => return Err(format!("unknown option {f}")),
+            _ if run.config.is_some() => return Err(format!("unexpected argument {a}: only one config file")),
+            _ => run.config = Some(PathBuf::from(a)),
+        }
+    }
+    Ok(Cli::Run(run))
+}
 
 /// `chokepoint import spec.yaml [-o out.yaml] [--force]`; returns the exit code.
 fn run_import(args: &[String]) -> i32 {

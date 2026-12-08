@@ -284,6 +284,8 @@ fn check_network(n: &Network) -> Result<(), String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Route {
+    /// Shown instead of `METHOD /path when {...}` in metrics, stats and the request log.
+    pub name: Option<String>,
     /// None or "*" = any method.
     pub method: Option<String>,
     /// Segments: literal, `:name` (captured, usable as {{name}}), or a final `*`.
@@ -326,9 +328,12 @@ pub struct Route {
 }
 
 impl Route {
-    /// Identifies a route across config changes: method, path and `when`, e.g.
-    /// `POST /v1/payments` or `POST /soap when {"header.soapaction":"Register"}`.
+    /// Identifies a route across config changes and in metrics, stats and the log: its
+    /// `name`, else method, path and `when`, e.g. `POST /soap when {"header.soapaction":"Register"}`.
     pub fn key(&self) -> String {
+        if let Some(n) = &self.name {
+            return n.clone();
+        }
         let method = self.method.as_deref().unwrap_or("*").to_ascii_uppercase();
         match &self.when {
             None => format!("{method} {}", self.path),
@@ -363,6 +368,7 @@ pub struct Variant {
 impl Default for Route {
     fn default() -> Self {
         Self {
+            name: None,
             method: None,
             path: "/*".into(),
             when: None,
@@ -435,6 +441,16 @@ impl Config {
         check_errors(&self.errors)?;
         check_network(&self.network)?;
         check_pods(&self.pods)?;
+        for (i, r) in self.routes.iter().enumerate() {
+            if let Some(n) = &r.name {
+                if n.trim().is_empty() || n.chars().any(char::is_control) {
+                    return Err(format!("route {}: name must be non-empty text on one line", r.path));
+                }
+                if self.routes.iter().enumerate().any(|(j, o)| j != i && o.key() == *n) {
+                    return Err(format!("route name '{n}' is used by another route"));
+                }
+            }
+        }
         for r in &mut self.routes {
             if r.body_file.is_some() || r.responses.iter().any(|v| v.body_file.is_some()) {
                 return Err(format!("route {}: body_file can only be used in a config file", r.path));

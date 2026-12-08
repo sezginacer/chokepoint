@@ -1216,3 +1216,69 @@ async fn random_key_and_seed_make_draws_repeatable() {
     assert_eq!(run(state(config)).await, run(state(config)).await);
     assert_ne!(run(state(&config.replace("seed: 7", ""))).await, run(state(&config.replace("seed: 7", ""))).await);
 }
+
+#[test]
+fn command_line_arguments() {
+    let parse = |s: &str| parse_run_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+    let run = |config: Option<&str>, host: Option<&str>, port: Option<u16>| {
+        Ok(Cli::Run(RunArgs { config: config.map(PathBuf::from), host: host.map(String::from), port }))
+    };
+    assert_eq!(parse(""), run(None, None, None));
+    assert_eq!(parse("c.yaml"), run(Some("c.yaml"), None, None));
+    assert_eq!(parse("--version"), Ok(Cli::Version));
+    assert_eq!(parse("c.yaml -v"), Ok(Cli::Version), "anywhere");
+    assert_eq!(parse("-h"), Ok(Cli::Help));
+    assert_eq!(parse("--host 127.0.0.1 c.yaml"), run(Some("c.yaml"), Some("127.0.0.1"), None));
+    assert_eq!(parse("c.yaml --host=::1 --port 81"), run(Some("c.yaml"), Some("::1"), Some(81)));
+    assert_eq!(parse("-p 9000"), run(None, None, Some(9000)));
+    for (bad, msg) in [
+        ("--port", "--port needs a value"),
+        ("-p 70000", "--port must be a number"),
+        ("--host 127.0.0.1:9000", "use --port for the port"),
+        ("--listen x", "unknown option --listen"),
+        ("a.yaml b.yaml", "only one config file"),
+    ] {
+        let e = parse(bad).unwrap_err();
+        assert!(e.contains(msg), "{bad}: {e}");
+    }
+
+    let addr = |cfg: &str, host: Option<&str>, port: Option<u16>| listen_address(cfg, host, port);
+    assert_eq!(addr("0.0.0.0:8080", None, None), "0.0.0.0:8080");
+    assert_eq!(addr("0.0.0.0:8080", Some("127.0.0.1"), None), "127.0.0.1:8080", "the host alone");
+    assert_eq!(addr("0.0.0.0:8080", None, Some(9000)), "0.0.0.0:9000", "the port alone");
+    assert_eq!(addr("0.0.0.0:8080", Some("localhost"), Some(81)), "localhost:81");
+    assert_eq!(addr("0.0.0.0:8080", Some("::1"), None), "[::1]:8080");
+    assert_eq!(addr("[::]:7000", Some("[::1]"), None), "[::1]:7000");
+    assert_eq!(addr("[::]:7000", None, Some(9000)), "[::]:9000");
+    assert_eq!(addr("127.0.0.1", None, None), "127.0.0.1:8080", "a config listen without a port gets 8080");
+}
+
+#[tokio::test(start_paused = true)]
+async fn route_names_label_metrics_and_stats() {
+    let st = state(
+        r#"
+        routes:
+          - name: register
+            path: /soap
+            when: { header.soapaction: { contains: '/Register"' } }
+          - path: /soap
+        "#,
+    );
+    call(&st, "POST", "/soap", &[("SOAPAction", r#""urn:x/Register""#)], "").await;
+    get(&st, "/soap").await;
+
+    let s = get(&st, "/__admin/stats").await.json();
+    assert_eq!(s["routes"]["register"]["requests"]["ok"], 1);
+    assert_eq!(s["routes"]["* /soap"]["requests"]["ok"], 1);
+    let m = get(&st, "/metrics").await.body;
+    assert!(m.lines().any(|l| l == r#"chokepoint_route_requests_total{route="register",outcome="ok"} 1"#), "{m}");
+
+    for (bad, err) in [
+        ("routes: [{ name: a, path: /x }, { name: a, path: /y }]", "route name 'a' is used by another route"),
+        ("routes: [{ name: '* /y', path: /x }, { path: /y }]", "route name '* /y' is used by another route"),
+        ("routes: [{ name: ' ', path: /x }]", "name must be non-empty"),
+    ] {
+        let e = yaml_serde::from_str::<Config>(bad).unwrap().validate().unwrap_err();
+        assert!(e.contains(err), "{bad}: {e}");
+    }
+}

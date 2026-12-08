@@ -329,7 +329,8 @@ routes:
 | `seed` | integer | none | Makes random draws repeatable; see [Repeatable randomness](#repeatable-randomness) |
 | `abandoned_requests` | `cancel` or `finish` | `cancel` | What a worker does when its client disconnects: free the slot at once, or [finish the work](#what-a-worker-does-when-the-client-gives-up) |
 | `timeline` | `autostart`, `steps[]` (`at`, `patch` or `reset`) | `true`, empty | [Scheduled config changes](#%EF%B8%8F-timeline) |
-| `routes[]` | `method` | any | HTTP method, or `*` |
+| `routes[]` | `name` | none | A short name for the route in metrics, stats and the request log, such as `register`. Must be unique |
+| | `method` | any | HTTP method, or `*` |
 | | `path` | `/*` | `:name` captures a segment; a trailing `*` matches the rest |
 | | `when` | none | Conditions the request must also meet, as in [variants](#-response-variants). Routes are tried in order, so several can share a path; see [One address, many operations](#one-address-many-operations) |
 | | `random_key` | none | A template such as `'{{body.orderId}}'`: requests with the same value get the same random draws; see [Repeatable randomness](#repeatable-randomness) |
@@ -343,7 +344,7 @@ routes:
 
 Response bodies and header values are templates; see [Response templates](#-response-templates).
 
-`listen` (default `0.0.0.0:8080`) is only read at startup. A config changed at runtime keeps the address chokepoint is listening on, so a whole config file can be sent to `PUT /__admin/config` as it is.
+`listen` (default `0.0.0.0:8080`) is only read at startup. Options given when starting chokepoint take precedence over the config file: `--host 127.0.0.1` replaces the host of `listen` and `--port 9000` (`-p`) its port, as in `chokepoint config.yaml --port 9000`. The address stays the same after a reload or a config change. `chokepoint --version` (`-v`) prints the version. A config changed at runtime keeps the address chokepoint is listening on, so a whole config file can be sent to `PUT /__admin/config` as it is.
 
 </details>
 
@@ -517,7 +518,7 @@ A request to a limited route passes the route's rate limit, then the service-wid
 
 Route rejections use the route's own `reject_status` and `status`, and are counted separately (`rejected_route_*`), so you can tell which limit was hit.
 
-Route counters survive config changes: a `PATCH` keeps the in-flight count, queue and rate-limit tokens of every route with the same method, path and `when`. Raising a route's `max_concurrency` lets its waiting requests in at once.
+Route counters survive config changes: a `PATCH` keeps the in-flight count, queue and rate-limit tokens of every route with the same `name`, or for a route without one, the same method, path and `when`. Raising a route's `max_concurrency` lets its waiting requests in at once.
 
 ### One address, many operations
 
@@ -525,7 +526,8 @@ Some services take every call at one address: a SOAP endpoint tells operations a
 
 ```yaml
 routes:
-  - path: /soap
+  - name: register                                 # the route's label in metrics and stats
+    path: /soap
     when: { header.soapaction: Register }
     rate_limit: { rps: 1, burst: 1, status: 500 }  # the provider's quota: one call per second
     responses:
@@ -746,7 +748,7 @@ python3 examples/tour/tour.py                              # another: the reques
 | `chokepoint_response_seconds` | histogram | Arrival to response, for requests that got a slot |
 | `chokepoint_queue_wait_seconds` | histogram | Time spent waiting for a slot |
 | `chokepoint_config_*` | gauge | Current limits, so config changes show up on your graphs |
-| `chokepoint_route_requests_total{route,outcome}` | counter | Requests per route and outcome. `route` is `METHOD /path`, plus `when {...}` for a route with its own `when` |
+| `chokepoint_route_requests_total{route,outcome}` | counter | Requests per route and outcome. `route` is the route's `name`, else `METHOD /path`, plus `when {...}` for a route with its own `when` |
 | `chokepoint_route_responses_total{route,response}` | counter | Which response answered: `default` or `responses[<i>]`, the variant's position |
 | `chokepoint_route_response_seconds{route}` | histogram | Arrival to response per route, for requests that got a slot |
 | `chokepoint_route_in_flight{route}`, `chokepoint_route_queued{route}`, `chokepoint_route_config_max_concurrency{route}` | gauge | Slots and queue of each route with its own limits |
