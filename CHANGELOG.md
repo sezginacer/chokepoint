@@ -7,6 +7,12 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+### Added
+- A route can have its own `when`, so several routes can share a path, for example one per
+  SOAP action or JSON-RPC method. Each gets its own rate limit, capacity, errors, network
+  faults and weighted variants. A route's identity (for carried-over counters, the request
+  log and metrics) now includes its `when`.
+
 ### Fixed
 - A config changed at runtime (`PUT`, `PATCH`, reload, timeline) keeps the address
   chokepoint is listening on. Before, `PUT` with a different `listen` was accepted and shown

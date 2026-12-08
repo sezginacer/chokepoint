@@ -314,6 +314,7 @@ routes:
 | `timeline` | `autostart`, `steps[]` (`at`, `patch` or `reset`) | `true`, empty | [Scheduled config changes](#%EF%B8%8F-timeline) |
 | `routes[]` | `method` | any | HTTP method, or `*` |
 | | `path` | `/*` | `:name` captures a segment; a trailing `*` matches the rest |
+| | `when` | none | Conditions the request must also meet, as in [variants](#-response-variants). Routes are tried in order, so several can share a path; see [One address, many operations](#one-address-many-operations) |
 | | `status`, `content_type` | `200`, `application/json` | The response status and type. A `json` content type turns on JSON escaping in templates |
 | | `headers`, `body` | none, `{}` | [Templates](#-response-templates) |
 | | `echo_headers` | none | Request headers copied to the response when present |
@@ -476,7 +477,27 @@ A request to a limited route passes the route's rate limit, then the service-wid
 
 Route rejections use the route's own `reject_status` and `status`, and are counted separately (`rejected_route_*`), so you can tell which limit was hit.
 
-Route counters survive config changes: a `PATCH` keeps the in-flight count, queue and rate-limit tokens of every route with the same method and path. Raising a route's `max_concurrency` lets its waiting requests in at once.
+Route counters survive config changes: a `PATCH` keeps the in-flight count, queue and rate-limit tokens of every route with the same method, path and `when`. Raising a route's `max_concurrency` lets its waiting requests in at once.
+
+### One address, many operations
+
+Some services take every call at one address: a SOAP endpoint tells operations apart by the `SOAPAction` header or the body, and a JSON-RPC one by the method in the body. Give each operation its own route with a `when`. Routes are tried in order, and the first whose method, path and `when` all fit takes the request, so each operation gets its own limits, faults and variants:
+
+```yaml
+routes:
+  - path: /soap
+    when: { header.soapaction: Register }
+    rate_limit: { rps: 1, burst: 1, status: 500 }  # the provider's quota: one call per second
+    responses:
+      - { weight: 98 }
+      - { weight: 2, status: 500, body: '<Fault>busy</Fault>' }
+  - path: /soap
+    when: { body: { matches: '<SendStart' } }      # the raw body, for XML
+    errors: { hang_rate: 1, hang_ms: 30000 }       # only this operation hangs
+  - path: /soap                                    # everything else
+```
+
+A route's `when` uses the same matchers as a variant's, except `path.<name>`: path parameters belong to the route that matched, so use them in a variant's `when`.
 
 ## 🧱 Several pods behind a load balancer
 

@@ -298,6 +298,16 @@ impl<'a> Ctx<'a> {
         Self { method, path, query, params, headers, body, body_value: OnceLock::new(), query_pairs: OnceLock::new() }
     }
 
+    /// The same request with the path parameters of the route that matched; anything
+    /// already parsed is kept.
+    pub fn with_params<'b>(self, params: &'b [(String, String)]) -> Ctx<'b>
+    where
+        'a: 'b,
+    {
+        let ctx: Ctx<'b> = self;
+        Ctx { params, ..ctx }
+    }
+
     /// The body as JSON; a form-encoded body becomes an object of strings.
     fn body_value(&self) -> Option<&Value> {
         self.body_value

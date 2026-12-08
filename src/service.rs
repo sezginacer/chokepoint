@@ -44,7 +44,9 @@ async fn serve(
     let cfg = st.cfg.load_full();
     let m = &st.metrics;
 
-    let Some((route, params)) = match_route(&cfg.routes, method, uri.path()) else {
+    // Parsed at most once, and only if a route's `when` or the response looks at the body.
+    let ctx = template::Ctx::new(method.as_str(), uri.path(), uri.query(), &[], headers, body);
+    let Some((route, params)) = match_route(&cfg.routes, &ctx) else {
         tally.count(Outcome::NotFound);
         return error(StatusCode::NOT_FOUND, "no route configured for this path");
     };
@@ -95,7 +97,7 @@ async fn serve(
         return error(StatusCode::INTERNAL_SERVER_ERROR, "route was not compiled");
     };
     // Pick the response now: a variant may have its own latency.
-    let ctx = template::Ctx::new(method.as_str(), uri.path(), uri.query(), &params, headers, body);
+    let ctx = ctx.with_params(&params);
     let chosen = compiled.select(&ctx);
     tally.note(|l| l.response = Some(chosen.label.clone()));
 
@@ -145,11 +147,13 @@ async fn serve(
     resp
 }
 
-pub fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Option<(&'a Route, Vec<(String, String)>)> {
-    let segs: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+/// The first route whose method, path and `when` fit the request, with its path parameters.
+pub fn match_route<'a>(routes: &'a [Route], ctx: &template::Ctx) -> Option<(&'a Route, Vec<(String, String)>)> {
+    let fits = |r: &Route| r.compiled.as_ref().is_none_or(|c| crate::matching::all_match(&c.when, ctx));
+    let segs: Vec<&str> = ctx.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     'routes: for r in routes {
         if let Some(m) = &r.method {
-            if m != "*" && !m.eq_ignore_ascii_case(method.as_str()) {
+            if m != "*" && !m.eq_ignore_ascii_case(ctx.method) {
                 continue;
             }
         }
@@ -157,7 +161,10 @@ pub fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Opti
         let mut params = Vec::new();
         for (i, p) in pat.iter().enumerate() {
             if *p == "*" && i == pat.len() - 1 {
-                return Some((r, params));
+                if fits(r) {
+                    return Some((r, params));
+                }
+                continue 'routes;
             }
             let Some(s) = segs.get(i) else { continue 'routes };
             if let Some(name) = p.strip_prefix(':') {
@@ -167,7 +174,7 @@ pub fn match_route<'a>(routes: &'a [Route], method: &Method, path: &str) -> Opti
                 continue 'routes;
             }
         }
-        if pat.len() == segs.len() {
+        if pat.len() == segs.len() && fits(r) {
             return Some((r, params));
         }
     }

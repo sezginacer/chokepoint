@@ -5,7 +5,7 @@ use super::*;
 use axum::body::to_bytes;
 use axum::body::{Body, Bytes};
 use axum::http::Request;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -84,8 +84,9 @@ fn route_matching() {
     .validate()
     .unwrap();
     let find = |m: &str, p: &str| {
-        service::match_route(&cfg.routes, &Method::from_bytes(m.as_bytes()).unwrap(), p)
-            .map(|(r, ps)| (r.path.clone(), ps))
+        let headers = HeaderMap::new();
+        let ctx = template::Ctx::new(m, p, None, &[], &headers, b"");
+        service::match_route(&cfg.routes, &ctx).map(|(r, ps)| (r.path.clone(), ps))
     };
 
     let (path, params) = find("post", "/orders/A%2042").unwrap();
@@ -1046,4 +1047,48 @@ async fn admin_api_refuses_requests_from_web_pages() {
     let r =
         call(&st, "GET", "/anything", &[("Origin", "https://app.example"), ("Sec-Fetch-Site", "cross-site")], "").await;
     assert_ne!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(start_paused = true)]
+async fn routes_can_share_a_path_and_split_by_when() {
+    // SOAP style: every operation is a POST to the same address.
+    let st = state(
+        r#"
+        routes:
+          - path: /soap
+            when: { header.soapaction: Register }
+            body: register
+            rate_limit: { rps: 1, burst: 1 }
+          - path: /soap
+            when: { body: { matches: '<SendStart' } }
+            body: send-start
+            errors: { error_rate: 1, error_status: 503 }
+          - path: /soap
+            body: other
+        "#,
+    );
+    let soap = |action: &'static str, body: &'static str| {
+        let st = st.clone();
+        async move { call(&st, "POST", "/soap", &[("SOAPAction", action)], body).await }
+    };
+
+    let r = soap("Register", "<Register/>").await;
+    assert_eq!((r.status, r.body.as_str()), (StatusCode::OK, "register"));
+    assert_eq!(soap("Register", "").await.status, StatusCode::TOO_MANY_REQUESTS, "Register has its own rate limit");
+    assert_eq!(soap("Status", "").await.body, "other", "the others are not limited by it");
+    assert_eq!(
+        soap("SendStart", "<SendStart id='1'/>").await.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "only SendStart fails"
+    );
+    assert_eq!(soap("Status", "<Status/>").await.status, StatusCode::OK);
+
+    // Each route keeps its own state across config changes, keyed by its `when` too.
+    let keys: Vec<String> = st.cfg.load().routes.iter().map(config::Route::key).collect();
+    assert_eq!(keys[0], r#"* /soap when {"header.soapaction":"Register"}"#);
+    assert!(!Arc::ptr_eq(&st.cfg.load().routes[0].state, &st.cfg.load().routes[2].state));
+
+    let bad = "routes: [{ path: /orders/:id, when: { path.id: '1' } }]";
+    let e = yaml_serde::from_str::<Config>(bad).unwrap().validate().unwrap_err();
+    assert!(e.contains("cannot use path parameters"), "{e}");
 }

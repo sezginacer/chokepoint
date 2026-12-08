@@ -23,6 +23,8 @@ pub struct CompiledResponse {
 
 #[derive(Debug)]
 pub struct CompiledRoute {
+    /// The route's own `when`; empty when it has none.
+    pub when: Vec<Condition>,
     pub default: CompiledResponse,
     pub conditional: Vec<(Vec<Condition>, CompiledResponse)>,
     pub weighted: Vec<(f64, CompiledResponse)>,
@@ -106,6 +108,14 @@ pub fn compile_route(r: &Route) -> Result<CompiledRoute, String> {
         .map(|h| HeaderName::from_bytes(h.as_bytes()).map_err(|_| format!("bad echo_headers name: {h}")))
         .collect::<Result<_, _>>()?;
     let what = format!("route {}", r.path);
+    let when = match &r.when {
+        None => vec![],
+        // Routes are matched before their path parameters are known.
+        Some(w) if w.keys().any(|k| k.starts_with("path.")) => {
+            return Err(format!("{what}: a route's 'when' cannot use path parameters; use a variant's 'when'"));
+        }
+        Some(w) => matching::compile(w, &[]).map_err(|e| format!("{what}: {e}"))?,
+    };
     let spec = ResponseSpec {
         status: r.status,
         content_type: &r.content_type,
@@ -138,5 +148,5 @@ pub fn compile_route(r: &Route) -> Result<CompiledRoute, String> {
             (None, None) => return Err(format!("{what}: needs 'when' or 'weight'")),
         }
     }
-    Ok(CompiledRoute { default, conditional, weighted })
+    Ok(CompiledRoute { when, default, conditional, weighted })
 }

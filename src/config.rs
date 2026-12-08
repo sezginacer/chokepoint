@@ -272,6 +272,9 @@ pub struct Route {
     pub method: Option<String>,
     /// Segments: literal, `:name` (captured, usable as {{name}}), or a final `*`.
     pub path: String,
+    /// Conditions the request must also meet for this route to match, like a variant's
+    /// `when`. Lets several routes share a path, e.g. one per SOAP action.
+    pub when: Option<serde_json::Map<String, serde_json::Value>>,
     pub status: u16,
     pub content_type: String,
     /// Header values are templates too (rendered without escaping; unsafe results are dropped).
@@ -300,9 +303,14 @@ pub struct Route {
 }
 
 impl Route {
-    /// Identifies a route across config changes: method and path, e.g. `POST /v1/payments`.
+    /// Identifies a route across config changes: method, path and `when`, e.g.
+    /// `POST /v1/payments` or `POST /soap when {"header.soapaction":"Register"}`.
     pub fn key(&self) -> String {
-        format!("{} {}", self.method.as_deref().unwrap_or("*").to_ascii_uppercase(), self.path)
+        let method = self.method.as_deref().unwrap_or("*").to_ascii_uppercase();
+        match &self.when {
+            None => format!("{method} {}", self.path),
+            Some(w) => format!("{method} {} when {}", self.path, serde_json::Value::Object(w.clone())),
+        }
     }
 
     pub fn has_limits(&self) -> bool {
@@ -331,6 +339,7 @@ impl Default for Route {
         Self {
             method: None,
             path: "/*".into(),
+            when: None,
             status: 200,
             content_type: "application/json".into(),
             headers: HashMap::new(),
