@@ -110,7 +110,16 @@ chokepoint is narrow on purpose: it models a dependency **that runs out of capac
 
 ## 🚀 Quick start
 
-**Download a binary** from the [latest release](https://github.com/sezginacer/chokepoint/releases/latest). Each archive holds the `chokepoint` binary, this README, the example config, sample OpenAPI specs, the k6 scenario, and `THIRD_PARTY_LICENSES.txt` with the licenses of the open source crates built into the binary.
+**With Homebrew** (macOS and Linux):
+
+```bash
+brew install sezginacer/tap/chokepoint
+chokepoint "$(brew --prefix)/share/chokepoint/config.yaml"
+```
+
+The example config, sample OpenAPI specs and the k6 scenario are installed under `$(brew --prefix)/share/chokepoint`.
+
+**Or download a binary** from the [latest release](https://github.com/sezginacer/chokepoint/releases/latest). Each archive holds the `chokepoint` binary, this README, the example config, sample OpenAPI specs, the k6 scenario, and `THIRD_PARTY_LICENSES.txt` with the licenses of the open source crates built into the binary.
 
 | System | Archive |
 |---|---|

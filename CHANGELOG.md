@@ -7,6 +7,9 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+### Added
+- Homebrew: `brew install sezginacer/tap/chokepoint` (macOS and Linux), starting with 0.4.0.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added
