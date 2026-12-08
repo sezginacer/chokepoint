@@ -192,7 +192,7 @@ struct RunArgs {
     port: Option<u16>,
 }
 
-/// `chokepoint [config.yaml] [-l host:port] [-p port]`, `-h` or `-v`, flags in any order.
+/// `chokepoint [config.yaml] [--host host] [-p port]`, `-h` or `-v`, flags in any order.
 fn parse_run_args(args: &[String]) -> Result<Cli, String> {
     let mut run = RunArgs::default();
     let mut it = args.iter();
