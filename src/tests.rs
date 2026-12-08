@@ -1240,6 +1240,16 @@ fn command_line_arguments() {
         let e = parse(bad).unwrap_err();
         assert!(e.contains(msg), "{bad}: {e}");
     }
+
+    let addr = |cfg: &str, listen: Option<&str>, port: Option<u16>| listen_address(cfg, listen, port);
+    assert_eq!(addr("0.0.0.0:8080", None, None), "0.0.0.0:8080");
+    assert_eq!(addr("0.0.0.0:8080", Some("127.0.0.1:9000"), None), "127.0.0.1:9000");
+    assert_eq!(addr("0.0.0.0:8080", Some("127.0.0.1"), None), "127.0.0.1:8080", "a host alone keeps the port");
+    assert_eq!(addr("0.0.0.0:8080", Some("localhost"), Some(81)), "localhost:81");
+    assert_eq!(addr("0.0.0.0:8080", Some("::1"), None), "[::1]:8080");
+    assert_eq!(addr("0.0.0.0:8080", Some("[::1]"), None), "[::1]:8080");
+    assert_eq!(addr("[::]:7000", Some("[::1]:9000"), None), "[::1]:9000");
+    assert_eq!(addr("[::]:7000", None, Some(9000)), "[::]:9000");
 }
 
 #[tokio::test(start_paused = true)]

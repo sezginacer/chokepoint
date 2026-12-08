@@ -122,13 +122,7 @@ async fn main() {
         }),
         None => Config::default(),
     };
-    if let Some(l) = run.listen {
-        cfg.listen = l;
-    }
-    if let Some(port) = run.port {
-        let host = cfg.listen.rsplit_once(':').map_or("0.0.0.0", |(h, _)| h);
-        cfg.listen = format!("{host}:{port}");
-    }
+    cfg.listen = listen_address(&cfg.listen, run.listen.as_deref(), run.port);
     let listen = cfg.listen.clone();
     eprintln!(
         "chokepoint listening on {listen} | max_concurrency={} queue_size={} rate_limit_rps={} routes={}",
@@ -160,10 +154,32 @@ Usage:
                                          --force overwrites an existing file
 
 Options:
-  -l, --listen <host:port>   address to listen on, instead of the config's listen
+  -l, --listen <host:port>   address to listen on, instead of the config's listen;
+                             a host alone keeps the configured port
   -p, --port <port>          port to listen on, keeping the host
   -v, --version              print the version
   -h, --help                 print this help";
+
+/// The address to bind: `--listen` (host:port, or a host alone that keeps the configured
+/// port) and `--port` applied to the config's `listen`.
+fn listen_address(configured: &str, listen: Option<&str>, port: Option<u16>) -> String {
+    let split = |a: &str| -> (String, Option<String>) {
+        let host_only = a.ends_with(']') || !a.contains(':') || a.parse::<std::net::IpAddr>().is_ok();
+        match a.rsplit_once(':') {
+            Some((h, p)) if !host_only => (h.to_string(), Some(p.to_string())),
+            _ if a.contains(':') && !a.starts_with('[') => (format!("[{a}]"), None), // a bare IPv6 address
+            _ => (a.to_string(), None),
+        }
+    };
+    let (mut host, mut configured_port) = split(configured);
+    if let Some(l) = listen {
+        let (h, p) = split(l);
+        host = h;
+        configured_port = p.or(configured_port);
+    }
+    let port = port.map(|p| p.to_string()).or(configured_port).unwrap_or_else(|| "8080".into());
+    format!("{host}:{port}")
+}
 
 #[derive(Debug, PartialEq)]
 enum Cli {
