@@ -207,9 +207,9 @@ fn len_arg(v: &Value) -> Result<usize, String> {
 }
 
 impl Gen {
-    pub fn generate(&self) -> Value {
+    /// A value drawn from `rng`, the request's own random source.
+    pub fn generate<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> Value {
         use rand::RngExt;
-        let mut rng = rand::rng();
         match self {
             Gen::Int { min, max } => Value::from(rng.random_range(*min..=*max)),
             Gen::Float { min, max, decimals } => {

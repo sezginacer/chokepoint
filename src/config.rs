@@ -31,6 +31,9 @@ pub struct Config {
     pub log_requests: bool,
     /// `text` (one readable line) or `json` (one JSON object per line).
     pub log_format: LogFormat,
+    /// Makes random draws repeatable: with a route's `random_key`, across runs; without,
+    /// for requests sent one at a time.
+    pub seed: Option<u64>,
     pub routes: Vec<Route>,
     /// Config changes applied at set times after the timeline starts.
     pub timeline: Timeline,
@@ -50,6 +53,7 @@ impl Default for Config {
             abandoned_requests: Abandoned::Cancel,
             log_requests: false,
             log_format: LogFormat::Text,
+            seed: None,
             routes: vec![],
             timeline: Timeline::default(),
         }
@@ -287,6 +291,9 @@ pub struct Route {
     /// Conditions the request must also meet for this route to match, like a variant's
     /// `when`. Lets several routes share a path, e.g. one per SOAP action.
     pub when: Option<serde_json::Map<String, serde_json::Value>>,
+    /// A template, e.g. '{{body.orderId}}': requests with the same value get the same
+    /// variant, latency, faults and generated values.
+    pub random_key: Option<String>,
     pub status: u16,
     pub content_type: String,
     /// Header values are templates too (rendered without escaping; unsafe results are dropped).
@@ -359,6 +366,7 @@ impl Default for Route {
             method: None,
             path: "/*".into(),
             when: None,
+            random_key: None,
             status: 200,
             content_type: "application/json".into(),
             headers: HashMap::new(),

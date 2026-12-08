@@ -311,11 +311,13 @@ routes:
 | `pods` | `count`, `balancer`, `overrides[]` | `1`, `round_robin`, none | [Several pods](#-several-pods-behind-a-load-balancer). With more than one pod, `capacity` is per pod |
 | `log_requests` | `true` or `false` | `false` | One line per request on stdout; see [Request log](#-request-log) |
 | `log_format` | `text` or `json` | `text` | How each log line is written |
+| `seed` | integer | none | Makes random draws repeatable; see [Repeatable randomness](#repeatable-randomness) |
 | `abandoned_requests` | `cancel` or `finish` | `cancel` | What a worker does when its client disconnects: free the slot at once, or [finish the work](#what-a-worker-does-when-the-client-gives-up) |
 | `timeline` | `autostart`, `steps[]` (`at`, `patch` or `reset`) | `true`, empty | [Scheduled config changes](#%EF%B8%8F-timeline) |
 | `routes[]` | `method` | any | HTTP method, or `*` |
 | | `path` | `/*` | `:name` captures a segment; a trailing `*` matches the rest |
 | | `when` | none | Conditions the request must also meet, as in [variants](#-response-variants). Routes are tried in order, so several can share a path; see [One address, many operations](#one-address-many-operations) |
+| | `random_key` | none | A template such as `'{{body.orderId}}'`: requests with the same value get the same random draws; see [Repeatable randomness](#repeatable-randomness) |
 | | `status`, `content_type` | `200`, `application/json` | The response status and type. A `json` content type turns on JSON escaping in templates |
 | | `headers`, `body` | none, `{}` | [Templates](#-response-templates) |
 | | `body_file` | none | A file whose content is the body, also a template. The path is relative to the config file. Read at startup and on reload; `PUT` and `PATCH` refuse it, so the unauthenticated admin API cannot read files |
@@ -406,6 +408,26 @@ body: >-
 | `rand`, `now_ms` | Older forms of `random.hex(16)` and `now.ms` | |
 
 Numbers and booleans render bare, so put them outside quotes. Strings render escaped, so put them inside quotes or add `| json`. Length is capped at 4096 and `random.pick` at 256 values.
+
+#### Repeatable randomness
+
+Each request draws its random values in a fixed order: the weighted variant, the latency, the injected error or hang, the network fault, then the generators in the response. Two settings make those draws repeatable:
+
+```yaml
+seed: 42                                  # optional; the same seed gives the same draws in every run
+routes:
+  - method: POST
+    path: /v1/payments
+    random_key: '{{body.orderId}}'        # the same order always gets the same answer
+    body: '{"paymentId":"{{uuid}}"}'
+    responses:
+      - { weight: 95 }
+      - { weight: 5, status: 503 }
+```
+
+- With `random_key`, requests whose key renders the same get the same variant, latency, faults and generated values, such as the `paymentId` above. A client that retries an order sees the same outcome, which is what idempotency tests need. Without `seed`, the mapping from key to outcome is fixed for the run; with `seed`, for every run.
+- With only `seed`, requests are numbered as they arrive and each number gets fixed draws. A run that sends one request at a time repeats exactly; with concurrent requests, the arrival order, and so the draws each request gets, can differ.
+- `seq` and `now.*` are counters and clocks, not random, so they are not affected. Neither is the `random` pod balancer.
 
 > [!IMPORTANT]
 > **Templates are safe by design.**

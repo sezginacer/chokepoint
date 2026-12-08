@@ -25,6 +25,7 @@ pub struct CompiledResponse {
 pub struct CompiledRoute {
     /// The route's own `when`; empty when it has none.
     pub when: Vec<Condition>,
+    pub random_key: Option<Template>,
     pub default: CompiledResponse,
     pub conditional: Vec<(Vec<Condition>, CompiledResponse)>,
     pub weighted: Vec<(f64, CompiledResponse)>,
@@ -38,7 +39,7 @@ impl CompiledRoute {
         }
         if !self.weighted.is_empty() {
             let total: f64 = self.weighted.iter().map(|(w, _)| w).sum();
-            let mut roll = rand::random::<f64>() * total;
+            let mut roll = ctx.with_rng(rand::RngExt::random::<f64>) * total;
             for (w, r) in &self.weighted {
                 if roll < *w {
                     return r;
@@ -148,5 +149,9 @@ pub fn compile_route(r: &Route) -> Result<CompiledRoute, String> {
             (None, None) => return Err(format!("{what}: needs 'when' or 'weight'")),
         }
     }
-    Ok(CompiledRoute { when, default, conditional, weighted })
+    let random_key = match &r.random_key {
+        None => None,
+        Some(k) => Some(Template::compile(k, &params).map_err(|e| format!("{what} random_key: {e}"))?),
+    };
+    Ok(CompiledRoute { when, random_key, default, conditional, weighted })
 }

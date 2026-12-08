@@ -1170,3 +1170,49 @@ async fn body_file_is_read_from_config_files_only() {
     assert!(load_file(&config).unwrap_err().contains("fault.xml"), "a missing file is an error");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn random_key_and_seed_make_draws_repeatable() {
+    let config = r#"
+        seed: 7
+        routes:
+          - method: POST
+            path: /pay
+            random_key: '{{body.id}}'
+            body: '{"tx":"{{uuid}}","n":{{random.int(1, 1000000)}}}'
+            responses: [{ weight: 1 }, { weight: 1, status: 503 }]
+          - path: /any
+            body: '{{random.int(1, 1000000)}}'
+        "#;
+    let pay = |st: &Arc<AppState>, id: &str| {
+        let (st, body) = (st.clone(), format!(r#"{{"id":"{id}"}}"#));
+        async move {
+            let r = call(&st, "POST", "/pay", &[], &body).await;
+            format!("{} {}", r.status, r.body)
+        }
+    };
+
+    let st = state(config);
+    let first = pay(&st, "order-1").await;
+    for _ in 0..5 {
+        assert_eq!(pay(&st, "order-1").await, first, "a retry of the same order gets the same answer");
+    }
+    let others: std::collections::HashSet<String> =
+        futures_util::future::join_all((2..12).map(|i| pay(&st, &format!("order-{i}")))).await.into_iter().collect();
+    assert!(others.len() > 1, "other keys get other draws");
+
+    // Another run with the same seed: the same key gets the same answer; another seed, another.
+    assert_eq!(pay(&state(config), "order-1").await, first);
+    assert_ne!(pay(&state(&config.replace("seed: 7", "seed: 8")), "order-1").await, first);
+
+    // Without a random_key, the seed repeats a run sent one request at a time.
+    let run = |st: Arc<AppState>| async move {
+        let mut out = vec![];
+        for _ in 0..5 {
+            out.push(get(&st, "/any").await.body);
+        }
+        out
+    };
+    assert_eq!(run(state(config)).await, run(state(config)).await);
+    assert_ne!(run(state(&config.replace("seed: 7", ""))).await, run(state(&config.replace("seed: 7", ""))).await);
+}

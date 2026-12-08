@@ -295,6 +295,8 @@ pub struct Ctx<'a> {
     pub body: &'a [u8],
     body_value: OnceLock<Option<Value>>,
     query_pairs: OnceLock<Vec<(String, String)>>,
+    /// Every random draw for this request: variant, latency, faults, generators.
+    rng: std::sync::Mutex<rand::rngs::StdRng>,
 }
 
 impl<'a> Ctx<'a> {
@@ -306,7 +308,29 @@ impl<'a> Ctx<'a> {
         headers: &'a HeaderMap,
         body: &'a [u8],
     ) -> Self {
-        Self { method, path, query, params, headers, body, body_value: OnceLock::new(), query_pairs: OnceLock::new() }
+        use rand::SeedableRng;
+        let rng = std::sync::Mutex::new(rand::rngs::StdRng::from_rng(&mut rand::rng()));
+        Self {
+            method,
+            path,
+            query,
+            params,
+            headers,
+            body,
+            body_value: OnceLock::new(),
+            query_pairs: OnceLock::new(),
+            rng,
+        }
+    }
+
+    /// From now on, draws are the same for the same seed.
+    pub fn reseed(&self, seed: u64) {
+        use rand::SeedableRng;
+        *self.rng.lock().unwrap() = rand::rngs::StdRng::seed_from_u64(seed);
+    }
+
+    pub fn with_rng<T>(&self, f: impl FnOnce(&mut rand::rngs::StdRng) -> T) -> T {
+        f(&mut self.rng.lock().unwrap())
     }
 
     /// The same request with the path parameters of the route that matched; anything
@@ -386,7 +410,7 @@ impl Source {
             Source::Method => s(ctx.method),
             Source::Path => s(ctx.path),
             Source::Query => s(ctx.query.unwrap_or("")),
-            Source::Gen(g) => Some(g.generate()),
+            Source::Gen(g) => Some(ctx.with_rng(|r| g.generate(r))),
             Source::BodyRaw => Some(Value::String(String::from_utf8_lossy(ctx.body).into_owned())),
             Source::PathParam(n) => ctx.params.iter().find(|(k, _)| k == n).and_then(|(_, v)| s(v)),
             Source::QueryParam(n) => ctx.query_param(n).and_then(s),

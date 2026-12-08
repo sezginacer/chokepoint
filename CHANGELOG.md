@@ -23,6 +23,10 @@ version may change the config format; such changes are listed here.
 - `log_format: json` writes the request log as one JSON object per line.
 - Template filter `capture:'<regex>'` takes the first group of a regex match, so values can
   be read from XML and other non-JSON bodies, e.g. a SOAP request's id.
+- Repeatable randomness. A route's `random_key` (a template such as `'{{body.orderId}}'`)
+  gives requests with the same key the same variant, latency, faults and generated values,
+  for idempotency tests. A global `seed` fixes those draws across runs, and without a
+  `random_key` repeats a run sent one request at a time.
 
 ### Changed
 - Startup, config-change and timeline messages go to stderr, so stdout carries only the

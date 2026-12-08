@@ -101,6 +101,9 @@ async fn serve(
     };
     // Pick the response now: a variant may have its own latency.
     let ctx = ctx.with_params(&params);
+    if let Some(seed) = request_seed(&cfg, route, compiled, &ctx, &st.seeded_requests) {
+        ctx.reseed(seed);
+    }
     let chosen = compiled.select(&ctx);
     route.state.stats.chose(&chosen.label);
     tally.note(|l| l.response = Some(chosen.label.clone()));
@@ -113,8 +116,12 @@ async fn serve(
         .or(route.latency.as_ref())
         .unwrap_or(&cfg.latency);
     let net = pod_override.and_then(|o| o.network.as_ref()).or(route.network.as_ref()).unwrap_or(&cfg.network);
-    let delay_ms = sim::sample_ms(latency) + sim::load_extra_ms(&cfg.load_curve, in_flight);
-    let roll: f64 = rand::random();
+    // Drawn in a fixed order, so a seeded request always gets the same ones.
+    let (sampled_ms, roll, net_roll) = ctx.with_rng(|r| {
+        use rand::RngExt;
+        (sim::sample_ms(latency, r), r.random::<f64>(), r.random::<f64>())
+    });
+    let delay_ms = sampled_ms + sim::load_extra_ms(&cfg.load_curve, in_flight);
 
     // A hung request keeps its slot for hang_ms instead of the latency, like a stuck worker.
     let hang = roll < errors.hang_rate;
@@ -147,9 +154,35 @@ async fn serve(
     };
     m.latency.observe(arrived.elapsed());
     rs.stats.latency.observe(arrived.elapsed());
-    let (resp, fault) = network::shape(resp, net, m).await;
+    let (resp, fault) = network::shape(resp, net, m, net_roll).await;
     tally.note(|l| l.fault = fault.map(NetFault::name));
     resp
+}
+
+/// The seed for this request's random draws: from its route's `random_key`, so the same key
+/// always gets the same variant, latency, faults and generated values; else from `seed` and
+/// the request's number, so a run sent one request at a time repeats; else none.
+fn request_seed(
+    cfg: &crate::config::Config,
+    route: &Route,
+    compiled: &crate::response::CompiledRoute,
+    ctx: &template::Ctx,
+    counter: &std::sync::atomic::AtomicU64,
+) -> Option<u64> {
+    if let Some(k) = &compiled.random_key {
+        let key = k.render(ctx, template::Escape::None);
+        return Some(fnv1a(&[&cfg.seed.unwrap_or(0).to_le_bytes(), route.key().as_bytes(), key.as_bytes()]));
+    }
+    cfg.seed.map(|s| fnv1a(&[&s.to_le_bytes(), &counter.fetch_add(1, SeqCst).to_le_bytes()]))
+}
+
+/// FNV-1a over the parts, with a separator: stable across builds, unlike `DefaultHasher`.
+fn fnv1a(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in parts.iter().flat_map(|p| p.iter().chain(&[0xff])) {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 /// The first route whose method, path and `when` fit the request, with its path parameters.

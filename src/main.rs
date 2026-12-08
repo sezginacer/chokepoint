@@ -28,6 +28,8 @@ struct AppState {
     change_lock: Mutex<()>,
     /// One entry per pod; existing pods keep their state when the count changes.
     pods: ArcSwap<Vec<Arc<PodState>>>,
+    /// Numbers requests for `seed` when their route has no `random_key`.
+    seeded_requests: std::sync::atomic::AtomicU64,
     /// Round-robin position of the load balancer.
     next_pod: std::sync::atomic::AtomicUsize,
     bucket: TokenBucket,
@@ -193,6 +195,7 @@ fn new_state(cfg: Config, config_path: Option<PathBuf>) -> Arc<AppState> {
     Arc::new(AppState {
         pods: ArcSwap::from_pointee((0..cfg.pods.count).map(|_| Arc::default()).collect()),
         next_pod: Default::default(),
+        seeded_requests: Default::default(),
         cfg: ArcSwap::from_pointee(cfg),
         bucket: TokenBucket::default(),
         metrics: Metrics::default(),
