@@ -102,22 +102,33 @@ fn load_file(path: &Path) -> Result<Config, String> {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("-h" | "--help") => {
-            println!("{USAGE}");
-            return;
-        }
-        Some("import") => std::process::exit(run_import(&args[1..])),
-        _ => {}
+    if args.first().map(String::as_str) == Some("import") {
+        std::process::exit(run_import(&args[1..]));
     }
-    let config_path = args.first().map(PathBuf::from);
-    let cfg = match &config_path {
+    let run = match parse_run_args(&args) {
+        Ok(Cli::Help) => return println!("{USAGE}"),
+        Ok(Cli::Version) => return println!("chokepoint {}", env!("CARGO_PKG_VERSION")),
+        Ok(Cli::Run(run)) => run,
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    let config_path = run.config;
+    let mut cfg = match &config_path {
         Some(p) => load_file(p).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1);
         }),
         None => Config::default(),
     };
+    if let Some(l) = run.listen {
+        cfg.listen = l;
+    }
+    if let Some(port) = run.port {
+        let host = cfg.listen.rsplit_once(':').map_or("0.0.0.0", |(h, _)| h);
+        cfg.listen = format!("{host}:{port}");
+    }
     let listen = cfg.listen.clone();
     eprintln!(
         "chokepoint listening on {listen} | max_concurrency={} queue_size={} rate_limit_rps={} routes={}",
@@ -143,10 +154,53 @@ async fn main() {
 const USAGE: &str = "chokepoint: simulates an external service for load testing
 
 Usage:
-  chokepoint [config.yaml]                          run the service
+  chokepoint [config.yaml] [-l host:port] [-p port] run the service; -l/--listen and
+                                                    -p/--port override the config's listen
+  chokepoint -v | --version                         print the version
   chokepoint import <openapi.yaml> [-o out.yaml] [--force]
                                                     write a config from an OpenAPI 3 spec;
                                                     --force overwrites an existing file";
+
+#[derive(Debug, PartialEq)]
+enum Cli {
+    Help,
+    Version,
+    Run(RunArgs),
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct RunArgs {
+    config: Option<PathBuf>,
+    listen: Option<String>,
+    port: Option<u16>,
+}
+
+/// `chokepoint [config.yaml] [-l host:port] [-p port]`, `-h` or `-v`, flags in any order.
+fn parse_run_args(args: &[String]) -> Result<Cli, String> {
+    let mut run = RunArgs::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        let mut value =
+            |name: &str| inline.clone().or_else(|| it.next().cloned()).ok_or(format!("{name} needs a value"));
+        match flag {
+            "-h" | "--help" => return Ok(Cli::Help),
+            "-v" | "--version" => return Ok(Cli::Version),
+            "-l" | "--listen" => run.listen = Some(value("--listen")?),
+            "-p" | "--port" => {
+                let v = value("--port")?;
+                run.port = Some(v.parse().map_err(|_| format!("--port must be a number from 0 to 65535, got {v}"))?);
+            }
+            f if f.starts_with('-') => return Err(format!("unknown option {f}")),
+            _ if run.config.is_some() => return Err(format!("unexpected argument {a}: only one config file")),
+            _ => run.config = Some(PathBuf::from(a)),
+        }
+    }
+    Ok(Cli::Run(run))
+}
 
 /// `chokepoint import spec.yaml [-o out.yaml] [--force]`; returns the exit code.
 fn run_import(args: &[String]) -> i32 {

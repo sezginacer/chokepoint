@@ -1216,3 +1216,28 @@ async fn random_key_and_seed_make_draws_repeatable() {
     assert_eq!(run(state(config)).await, run(state(config)).await);
     assert_ne!(run(state(&config.replace("seed: 7", ""))).await, run(state(&config.replace("seed: 7", ""))).await);
 }
+
+#[test]
+fn command_line_arguments() {
+    let parse = |s: &str| parse_run_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+    let run = |config: Option<&str>, listen: Option<&str>, port: Option<u16>| {
+        Ok(Cli::Run(RunArgs { config: config.map(PathBuf::from), listen: listen.map(String::from), port }))
+    };
+    assert_eq!(parse(""), run(None, None, None));
+    assert_eq!(parse("c.yaml"), run(Some("c.yaml"), None, None));
+    assert_eq!(parse("--version"), Ok(Cli::Version));
+    assert_eq!(parse("c.yaml -v"), Ok(Cli::Version), "anywhere");
+    assert_eq!(parse("-h"), Ok(Cli::Help));
+    assert_eq!(parse("-l 127.0.0.1:9000 c.yaml"), run(Some("c.yaml"), Some("127.0.0.1:9000"), None));
+    assert_eq!(parse("c.yaml --listen=[::1]:9000 --port 81"), run(Some("c.yaml"), Some("[::1]:9000"), Some(81)));
+    assert_eq!(parse("-p 9000"), run(None, None, Some(9000)));
+    for (bad, msg) in [
+        ("--port", "--port needs a value"),
+        ("-p 70000", "--port must be a number"),
+        ("--verbose", "unknown option --verbose"),
+        ("a.yaml b.yaml", "only one config file"),
+    ] {
+        let e = parse(bad).unwrap_err();
+        assert!(e.contains(msg), "{bad}: {e}");
+    }
+}
