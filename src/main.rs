@@ -122,7 +122,7 @@ async fn main() {
         }),
         None => Config::default(),
     };
-    cfg.listen = listen_address(&cfg.listen, run.listen.as_deref(), run.port);
+    cfg.listen = listen_address(&cfg.listen, run.host.as_deref(), run.port);
     let listen = cfg.listen.clone();
     eprintln!(
         "chokepoint listening on {listen} | max_concurrency={} queue_size={} rate_limit_rps={} routes={}",
@@ -154,29 +154,26 @@ Usage:
                                          --force overwrites an existing file
 
 Options:
-  -l, --listen <host:port>   address to listen on, instead of the config's listen;
-                             a host alone keeps the configured port
-  -p, --port <port>          port to listen on, keeping the host
+      --host <host>          host to listen on, instead of the one in the config's listen
+  -p, --port <port>          port to listen on, instead of the one in the config's listen
   -v, --version              print the version
   -h, --help                 print this help";
 
-/// The address to bind: `--listen` (host:port, or a host alone that keeps the configured
-/// port) and `--port` applied to the config's `listen`.
-fn listen_address(configured: &str, listen: Option<&str>, port: Option<u16>) -> String {
-    let split = |a: &str| -> (String, Option<String>) {
-        let host_only = a.ends_with(']') || !a.contains(':') || a.parse::<std::net::IpAddr>().is_ok();
-        match a.rsplit_once(':') {
-            Some((h, p)) if !host_only => (h.to_string(), Some(p.to_string())),
-            _ if a.contains(':') && !a.starts_with('[') => (format!("[{a}]"), None), // a bare IPv6 address
-            _ => (a.to_string(), None),
-        }
-    };
-    let (mut host, mut configured_port) = split(configured);
-    if let Some(l) = listen {
-        let (h, p) = split(l);
-        host = h;
-        configured_port = p.or(configured_port);
+/// Host and port of an address; the port is missing for a host alone, and a bare IPv6
+/// address gets brackets.
+fn split_host_port(a: &str) -> (String, Option<String>) {
+    let host_only = a.ends_with(']') || !a.contains(':') || a.parse::<std::net::IpAddr>().is_ok();
+    match a.rsplit_once(':') {
+        Some((h, p)) if !host_only => (h.to_string(), Some(p.to_string())),
+        _ if a.contains(':') && !a.starts_with('[') => (format!("[{a}]"), None),
+        _ => (a.to_string(), None),
     }
+}
+
+/// The address to bind: the config's `listen`, with `--host` and `--port` replacing its parts.
+fn listen_address(configured: &str, host: Option<&str>, port: Option<u16>) -> String {
+    let (configured_host, configured_port) = split_host_port(configured);
+    let host = host.map_or(configured_host, |h| split_host_port(h).0);
     let port = port.map(|p| p.to_string()).or(configured_port).unwrap_or_else(|| "8080".into());
     format!("{host}:{port}")
 }
@@ -191,7 +188,7 @@ enum Cli {
 #[derive(Debug, Default, PartialEq)]
 struct RunArgs {
     config: Option<PathBuf>,
-    listen: Option<String>,
+    host: Option<String>,
     port: Option<u16>,
 }
 
@@ -209,7 +206,13 @@ fn parse_run_args(args: &[String]) -> Result<Cli, String> {
         match flag {
             "-h" | "--help" => return Ok(Cli::Help),
             "-v" | "--version" => return Ok(Cli::Version),
-            "-l" | "--listen" => run.listen = Some(value("--listen")?),
+            "--host" => {
+                let h = value("--host")?;
+                if split_host_port(&h).1.is_some() {
+                    return Err(format!("--host takes a host without a port, got {h}; use --port for the port"));
+                }
+                run.host = Some(h);
+            }
             "-p" | "--port" => {
                 let v = value("--port")?;
                 run.port = Some(v.parse().map_err(|_| format!("--port must be a number from 0 to 65535, got {v}"))?);

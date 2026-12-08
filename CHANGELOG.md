@@ -8,8 +8,8 @@ version may change the config format; such changes are listed here.
 ## [Unreleased]
 
 ### Added
-- `-v`/`--version` prints the version. `-l`/`--listen host:port` (or a host alone, keeping the
-  port) and `-p`/`--port` override the config's `listen`. Before, `--version` was read as a config file name. Unknown options
+- `-v`/`--version` prints the version. `--host` and `-p`/`--port` replace the host and the port
+  of the config's `listen`. Before, `--version` was read as a config file name. Unknown options
   are now an error.
 - A route can have a `name`. Metrics, stats and the request log show it instead of
   `METHOD /path when {...}`, which is long and escaped in Prometheus labels.

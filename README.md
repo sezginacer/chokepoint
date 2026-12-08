@@ -344,7 +344,7 @@ routes:
 
 Response bodies and header values are templates; see [Response templates](#-response-templates).
 
-`listen` (default `0.0.0.0:8080`) is only read at startup. On the command line, `--listen 127.0.0.1:9000` (`-l`) replaces it, `--listen 127.0.0.1` replaces only the host, and `--port 9000` (`-p`) only the port: `chokepoint config.yaml --port 9000`. `chokepoint --version` (`-v`) prints the version. A config changed at runtime keeps the address chokepoint is listening on, so a whole config file can be sent to `PUT /__admin/config` as it is.
+`listen` (default `0.0.0.0:8080`) is only read at startup. On the command line, `--host 127.0.0.1` replaces its host and `--port 9000` (`-p`) its port: `chokepoint config.yaml --port 9000`. `chokepoint --version` (`-v`) prints the version. A config changed at runtime keeps the address chokepoint is listening on, so a whole config file can be sent to `PUT /__admin/config` as it is.
 
 </details>
 
