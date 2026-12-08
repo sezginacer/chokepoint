@@ -92,7 +92,9 @@ impl AppState {
 
 fn load_file(path: &Path) -> Result<Config, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    yaml_serde::from_str::<Config>(&text).map_err(|e| format!("bad config: {e}"))?.validate()
+    let mut cfg = yaml_serde::from_str::<Config>(&text).map_err(|e| format!("bad config: {e}"))?;
+    cfg.read_body_files(path.parent().unwrap_or(Path::new(".")))?;
+    cfg.validate()
 }
 
 #[tokio::main]

@@ -317,8 +317,9 @@ routes:
 | | `when` | none | Conditions the request must also meet, as in [variants](#-response-variants). Routes are tried in order, so several can share a path; see [One address, many operations](#one-address-many-operations) |
 | | `status`, `content_type` | `200`, `application/json` | The response status and type. A `json` content type turns on JSON escaping in templates |
 | | `headers`, `body` | none, `{}` | [Templates](#-response-templates) |
+| | `body_file` | none | A file whose content is the body, also a template. The path is relative to the config file. Read at startup and on reload; `PUT` and `PATCH` refuse it, so the unauthenticated admin API cannot read files |
 | | `echo_headers` | none | Request headers copied to the response when present |
-| | `responses[]` | none | [Variants](#-response-variants): `when` or `weight`, plus any of `status`, `content_type`, `headers`, `body`, `latency` |
+| | `responses[]` | none | [Variants](#-response-variants): `when` or `weight`, plus any of `status`, `content_type`, `headers`, `body`, `body_file`, `latency` |
 | | `latency`, `errors`, `network` | global | Per-route overrides |
 | | `capacity`, `rate_limit` | none | The route's own limits, checked before the service-wide ones. See [Per-route limits](#-per-route-limits) |
 
@@ -498,6 +499,16 @@ routes:
 ```
 
 A route's `when` uses the same matchers as a variant's, except `path.<name>`: path parameters belong to the route that matched, so use them in a variant's `when`.
+
+To serve the WSDL that SOAP clients fetch with `?wsdl`, put it in a file next to the config. The file is a template, so the service address in it can follow the host the client used:
+
+```yaml
+  - method: GET
+    path: /soap
+    when: { query.wsdl: { exists: true } }  # query names are case-sensitive: use the client's ?wsdl or ?WSDL
+    content_type: text/xml
+    body_file: wsdl/service.wsdl        # <soap:address location="http://{{header.host}}/soap"/>
+```
 
 ## 🧱 Several pods behind a load balancer
 

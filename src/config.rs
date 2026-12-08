@@ -282,6 +282,10 @@ pub struct Route {
     /// A template, see `template.rs`: {{path.id}}, {{query.page}}, {{header.x-tenant}},
     /// {{body.order.items[0].sku | json}}, {{body}}, {{method}}, {{now_ms}}, {{uuid}} ...
     pub body: String,
+    /// A file whose content replaces `body`, relative to the config file. Read when the
+    /// file is loaded; refused through the admin API, which must not read host files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_file: Option<String>,
     pub latency: Option<Latency>,
     pub errors: Option<Errors>,
     pub network: Option<Network>,
@@ -331,6 +335,9 @@ pub struct Variant {
     pub content_type: Option<String>,
     pub headers: HashMap<String, String>,
     pub body: Option<String>,
+    /// Like the route's `body_file`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_file: Option<String>,
     pub latency: Option<Latency>,
 }
 
@@ -344,6 +351,7 @@ impl Default for Route {
             content_type: "application/json".into(),
             headers: HashMap::new(),
             body: "{}".into(),
+            body_file: None,
             latency: None,
             errors: None,
             network: None,
@@ -408,6 +416,9 @@ impl Config {
         check_network(&self.network)?;
         check_pods(&self.pods)?;
         for r in &mut self.routes {
+            if r.body_file.is_some() || r.responses.iter().any(|v| v.body_file.is_some()) {
+                return Err(format!("route {}: body_file can only be used in a config file", r.path));
+            }
             if !r.path.starts_with('/') {
                 return Err(format!("route path must start with '/': {}", r.path));
             }
@@ -445,6 +456,24 @@ impl Config {
 }
 
 impl Config {
+    /// Replaces every `body_file` with the file's content, `dir` being the config file's folder.
+    pub fn read_body_files(&mut self, dir: &std::path::Path) -> Result<(), String> {
+        let read = |f: &str| {
+            std::fs::read_to_string(dir.join(f)).map_err(|e| format!("body_file {}: {e}", dir.join(f).display()))
+        };
+        for r in &mut self.routes {
+            if let Some(f) = r.body_file.take() {
+                r.body = read(&f)?;
+            }
+            for v in &mut r.responses {
+                if let Some(f) = v.body_file.take() {
+                    v.body = Some(read(&f)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Gives each route the live state of the same route (same `key`) in `old`, so that
     /// in-flight counts, queues and rate-limit tokens survive a config change. New
     /// limits take effect at once, also for requests already waiting.

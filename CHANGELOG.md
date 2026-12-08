@@ -16,6 +16,10 @@ version may change the config format; such changes are listed here.
   `chokepoint_route_responses_total{route,response}` (which variant answered) and the
   `chokepoint_route_response_seconds{route}` histogram. `/__admin/stats` lists every route
   with the same counts; before, it listed only routes with their own limits.
+- `body_file` on a route or variant: the body comes from a file, relative to the config
+  file, and is a template like `body`. Useful for WSDLs and other large or static bodies.
+  Only config files may use it; the admin API refuses it, so it cannot be used to read
+  files on the host.
 
 ### Fixed
 - A config changed at runtime (`PUT`, `PATCH`, reload, timeline) keeps the address

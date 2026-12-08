@@ -1135,3 +1135,38 @@ async fn stats_and_metrics_per_route_and_response() {
         assert!(m.lines().any(|l| l == line), "missing line: {line}\n{m}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn body_file_is_read_from_config_files_only() {
+    let dir = std::env::temp_dir().join(format!("chokepoint-body-file-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("wsdl")).unwrap();
+    std::fs::write(dir.join("wsdl/service.wsdl"), r#"<soap:address location="http://{{header.host}}/soap"/>"#).unwrap();
+    std::fs::write(dir.join("fault.xml"), "<Fault/>").unwrap();
+    let config = dir.join("config.yaml");
+    std::fs::write(
+        &config,
+        "routes:\n  - path: /soap\n    content_type: text/xml\n    body_file: wsdl/service.wsdl\n    \
+         responses: [{ when: { query.fail: { exists: true } }, body_file: fault.xml }]\n",
+    )
+    .unwrap();
+
+    let st = new_state(load_file(&config).unwrap(), Some(config.clone()));
+    let r = call(&st, "GET", "/soap?wsdl", &[("Host", "mock:8080")], "").await;
+    assert_eq!(r.body, r#"<soap:address location="http://mock:8080/soap"/>"#, "the file is a template");
+    assert_eq!(get(&st, "/soap?fail").await.body, "<Fault/>");
+    assert_eq!(call(&st, "POST", "/__admin/reload", &[], "").await.status, StatusCode::OK, "reload reads it again");
+
+    // The admin API has no authentication, so it must not be a way to read host files.
+    for change in [
+        ("PUT", "routes: [{ path: /x, body_file: /etc/hosts }]"),
+        ("PATCH", r#"{"routes":[{"path":"/x","body_file":"/etc/hosts"}]}"#),
+    ] {
+        let r = call(&st, change.0, "/__admin/config", &[], change.1).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", change.0);
+        assert!(r.body.contains("body_file can only be used in a config file"), "{}", r.body);
+    }
+
+    std::fs::remove_file(dir.join("fault.xml")).unwrap();
+    assert!(load_file(&config).unwrap_err().contains("fault.xml"), "a missing file is an error");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
