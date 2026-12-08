@@ -21,6 +21,8 @@ version may change the config format; such changes are listed here.
   Only config files may use it; the admin API refuses it, so it cannot be used to read
   files on the host.
 - `log_format: json` writes the request log as one JSON object per line.
+- Template filter `capture:'<regex>'` takes the first group of a regex match, so values can
+  be read from XML and other non-JSON bodies, e.g. a SOAP request's id.
 
 ### Changed
 - Startup, config-change and timeline messages go to stderr, so stdout carries only the

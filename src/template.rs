@@ -67,6 +67,8 @@ enum Filter {
     Upper,
     Lower,
     Default(Value),
+    /// The first capture group of a regex (or the whole match), else missing.
+    Capture(regex::Regex),
 }
 
 // ---------- compiling ----------
@@ -236,7 +238,16 @@ fn parse_filter(s: &str) -> Result<Filter, String> {
         ("lower", None) => Ok(Filter::Lower),
         ("default", Some(a)) => parse_literal(a).map(Filter::Default),
         ("default", None) => Err("default needs a value, e.g. default:0 or default:\"n/a\"".into()),
-        _ => Err(format!("unknown filter '{s}'. Use json, raw, upper, lower or default:<value>")),
+        ("capture", Some(a)) => match parse_literal(a) {
+            Ok(Value::String(re)) => regex::RegexBuilder::new(&re)
+                .size_limit(1 << 20)
+                .build()
+                .map(Filter::Capture)
+                .map_err(|e| format!("capture: {e}")),
+            _ => Err("capture needs a quoted regex, e.g. capture:'<Id>(.*?)</Id>'".into()),
+        },
+        ("capture", None) => Err("capture needs a quoted regex, e.g. capture:'<Id>(.*?)</Id>'".into()),
+        _ => Err(format!("unknown filter '{s}'. Use json, raw, upper, lower, default:<value> or capture:'<regex>'")),
     }
 }
 
@@ -420,6 +431,15 @@ fn render_expr(src: &Source, filters: &[Filter], ctx: &Ctx, escape: Escape) -> S
                     *s = s.to_lowercase();
                 }
             }
+            Filter::Capture(re) => {
+                v = match &v {
+                    Some(Value::String(s)) => re
+                        .captures(s)
+                        .and_then(|c| c.get(1).or_else(|| c.get(0)))
+                        .map(|m| Value::String(m.as_str().to_string())),
+                    _ => None,
+                };
+            }
             Filter::Json => as_json = true,
             Filter::Raw => raw = true,
         }
@@ -451,6 +471,25 @@ mod tests {
 
     fn json(tpl: &str, body: &str) -> String {
         render(tpl, &[], body, None, Escape::Json)
+    }
+
+    #[test]
+    fn capture_filter() {
+        let soap = r#"<soap:Body><Register><Id>A-42</Id><Note>a "b"</Note></Register></soap:Body>"#;
+        let text = |tpl: &str| render(tpl, &[], soap, None, Escape::None);
+        assert_eq!(text("{{body | capture:'<Id>(.*?)</Id>'}}"), "A-42", "the first group");
+        assert_eq!(text("{{body | capture:'Reg(ister|ion)'}}"), "ister", "'|' inside quotes is part of the regex");
+        assert_eq!(text("{{body | capture:\"<Id>[^<]+\"}}"), "<Id>A-42", "no group: the whole match");
+        assert_eq!(text("{{body | capture:'<Missing>(.*)</Missing>' | default:'none'}}"), "none");
+        assert_eq!(
+            render("{{query.ref | capture:'^(\\d+)' | upper}}", &[], "", Some("ref=123abc"), Escape::None),
+            "123"
+        );
+        // In a JSON body the result is escaped like any string.
+        assert_eq!(json(r#"{"note":"{{body | capture:'<Note>(.*?)</Note>'}}"}"#, soap), r#"{"note":"a \"b\""}"#);
+        for bad in ["{{body | capture}}", "{{body | capture:<a>}}", "{{body | capture:'('}}"] {
+            assert!(Template::compile(bad, &[]).is_err(), "{bad}");
+        }
     }
 
     #[test]

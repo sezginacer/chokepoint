@@ -375,6 +375,7 @@ An expression is `{{ source | filter | filter }}`.
 | `json` | Writes a complete JSON value: strings quoted, objects and arrays as JSON, a missing value as `null`. **Use it outside quotes** |
 | `default:<value>` | Used when the value is missing, `null` or empty. The value is `'text'`, `"text"`, a number, `true`, `false` or `null` |
 | `upper`, `lower` | Changes the case of a string |
+| `capture:'<regex>'` | The regex's first group, or the whole match if it has none; missing if it does not match. Reads values out of XML or text bodies: `{{body \| capture:'<OrderId>(.*?)</OrderId>'}}`. Quote the regex; it cannot contain `}}` |
 | `raw` | Turns off JSON escaping for this value |
 
 A missing value renders as an empty string, or as `null` with `json`. Numbers, booleans, objects and arrays render as JSON in any case.
