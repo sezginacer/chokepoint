@@ -7,6 +7,10 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+### Added
+- At startup, chokepoint lists its routes on stderr: method, path, `when` and `name`, in the
+  order they are matched.
+
 ## [0.4.1] - 2026-12-08
 
 ### Added

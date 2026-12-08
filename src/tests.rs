@@ -1282,3 +1282,22 @@ async fn route_names_label_metrics_and_stats() {
         assert!(e.contains(err), "{bad}: {e}");
     }
 }
+
+#[test]
+fn startup_lists_the_routes() {
+    let cfg = yaml_serde::from_str::<Config>(
+        r#"
+        routes:
+          - { method: get, path: /v1/health }
+          - { name: register, method: POST, path: /soap, when: { header.soapaction: Register } }
+          - { path: /files/* }
+        "#,
+    )
+    .unwrap()
+    .validate()
+    .unwrap();
+    assert_eq!(
+        route_list(&cfg),
+        "  GET     /v1/health\n  POST    /soap  when {\"header.soapaction\":\"Register\"}  [register]\n  *       /files/*\n"
+    );
+}

@@ -131,6 +131,7 @@ async fn main() {
         cfg.rate_limit.rps,
         cfg.routes.len()
     );
+    eprint!("{}", route_list(&cfg));
 
     let autostart = cfg.timeline.autostart && !cfg.timeline.steps.is_empty();
     let state = new_state(cfg, config_path);
@@ -176,6 +177,19 @@ fn listen_address(configured: &str, host: Option<&str>, port: Option<u16>) -> St
     let host = host.map_or(configured_host, |h| split_host_port(h).0);
     let port = port.map(|p| p.to_string()).or(configured_port).unwrap_or_else(|| "8080".into());
     format!("{host}:{port}")
+}
+
+/// One line per route, in matching order, for the startup message.
+fn route_list(cfg: &Config) -> String {
+    cfg.routes
+        .iter()
+        .map(|r| {
+            let method = r.method.as_deref().unwrap_or("*").to_ascii_uppercase();
+            let when = r.when.as_ref().map(|w| format!("  when {}", serde_json::Value::Object(w.clone())));
+            let name = r.name.as_ref().map(|n| format!("  [{n}]"));
+            format!("  {method:<7} {}{}{}\n", r.path, when.unwrap_or_default(), name.unwrap_or_default())
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq)]
