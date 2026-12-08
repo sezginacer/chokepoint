@@ -114,10 +114,10 @@ chokepoint is narrow on purpose: it models a dependency **that runs out of capac
 
 ```bash
 brew install sezginacer/tap/chokepoint
-chokepoint "$(brew --prefix)/share/chokepoint/config.yaml"
+chokepoint config.yaml
 ```
 
-The example config, sample OpenAPI specs and the k6 scenario are installed under `$(brew --prefix)/share/chokepoint`.
+To start from the example config, copy it: `cp "$(brew --prefix)/share/chokepoint/config.yaml" .`. The sample OpenAPI specs and the k6 scenario are in the same folder.
 
 **Or download a binary** from the [latest release](https://github.com/sezginacer/chokepoint/releases/latest). Each archive holds the `chokepoint` binary, this README, the example config, sample OpenAPI specs, the k6 scenario, and `THIRD_PARTY_LICENSES.txt` with the licenses of the open source crates built into the binary.
 

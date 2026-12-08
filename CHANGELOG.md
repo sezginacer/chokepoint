@@ -9,6 +9,7 @@ version may change the config format; such changes are listed here.
 
 ### Added
 - Homebrew: `brew install sezginacer/tap/chokepoint` (macOS and Linux), starting with 0.4.0.
+  The release workflow updates the formula in the tap for each new version.
 
 ## [0.4.0] - 2026-12-08
 
