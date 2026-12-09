@@ -7,6 +7,8 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-09
+
 ### Added
 - At startup, chokepoint lists on stderr its routes (method, path and `name`, in the order
   they are matched) and, under a separate heading, the admin endpoints.
@@ -161,7 +163,8 @@ The first release.
 - Dockerfile, Docker Compose setup with Prometheus, Makefile, CI with a coverage gate,
   and release binaries for Linux (static) and macOS.
 
-[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/sezginacer/chokepoint/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/sezginacer/chokepoint/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/sezginacer/chokepoint/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/sezginacer/chokepoint/compare/v0.3.2...v0.3.3
