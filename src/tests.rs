@@ -1283,8 +1283,8 @@ async fn route_names_label_metrics_and_stats() {
     }
 }
 
-#[test]
-fn startup_lists_the_routes() {
+#[tokio::test(start_paused = true)]
+async fn startup_lists_the_routes_and_admin_endpoints() {
     let cfg = yaml_serde::from_str::<Config>(
         r#"
         routes:
@@ -1296,8 +1296,24 @@ fn startup_lists_the_routes() {
     .unwrap()
     .validate()
     .unwrap();
-    assert_eq!(
-        route_list(&cfg),
-        "  GET     /v1/health\n  POST    /soap  when {\"header.soapaction\":\"Register\"}  [register]\n  *       /files/*\n"
+    let list = route_list(&cfg);
+    assert!(
+        list.starts_with(
+            "routes:\n  GET     /v1/health\n  POST    /soap  [register]\n  *       /files/*\nadmin (no authentication"
+        ),
+        "{list}"
     );
+    assert!(list.ends_with("  GET     /metrics\n"), "{list}");
+
+    // Every admin endpoint listed is served (not 404 or 405).
+    let st = state("timeline: { steps: [{ at: 1h, reset: true }] }");
+    for (method, path) in admin::ENDPOINTS {
+        let body = if method == "GET" || method == "POST" { "" } else { "{}" };
+        let r = call(&st, method, path, &[], body).await;
+        assert!(
+            ![StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED].contains(&r.status),
+            "{method} {path}: {}",
+            r.status
+        );
+    }
 }

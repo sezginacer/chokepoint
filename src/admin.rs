@@ -14,6 +14,19 @@ use std::sync::atomic::Ordering::SeqCst;
 
 type St = State<Arc<AppState>>;
 
+/// The endpoints `router` serves, for the startup message. A test keeps the two in step.
+pub const ENDPOINTS: [(&str, &str); 9] = [
+    ("GET", "/__admin/config"),
+    ("PUT", "/__admin/config"),
+    ("PATCH", "/__admin/config"),
+    ("POST", "/__admin/reload"),
+    ("GET", "/__admin/stats"),
+    ("GET", "/__admin/timeline"),
+    ("POST", "/__admin/timeline/start"),
+    ("POST", "/__admin/timeline/stop"),
+    ("GET", "/metrics"),
+];
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/__admin/config", get(get_config).put(put_config).patch(patch_config))

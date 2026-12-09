@@ -179,17 +179,19 @@ fn listen_address(configured: &str, host: Option<&str>, port: Option<u16>) -> St
     format!("{host}:{port}")
 }
 
-/// One line per route, in matching order, for the startup message.
+/// The routes in matching order, then the admin endpoints, for the startup message.
 fn route_list(cfg: &Config) -> String {
-    cfg.routes
-        .iter()
-        .map(|r| {
-            let method = r.method.as_deref().unwrap_or("*").to_ascii_uppercase();
-            let when = r.when.as_ref().map(|w| format!("  when {}", serde_json::Value::Object(w.clone())));
-            let name = r.name.as_ref().map(|n| format!("  [{n}]"));
-            format!("  {method:<7} {}{}{}\n", r.path, when.unwrap_or_default(), name.unwrap_or_default())
-        })
-        .collect()
+    let mut out = String::from("routes:\n");
+    for r in &cfg.routes {
+        let method = r.method.as_deref().unwrap_or("*").to_ascii_uppercase();
+        let name = r.name.as_ref().map(|n| format!("  [{n}]")).unwrap_or_default();
+        out += &format!("  {method:<7} {}{name}\n", r.path);
+    }
+    out += "admin (no authentication, keep it private):\n";
+    for (method, path) in admin::ENDPOINTS {
+        out += &format!("  {method:<7} {path}\n");
+    }
+    out
 }
 
 #[derive(Debug, PartialEq)]

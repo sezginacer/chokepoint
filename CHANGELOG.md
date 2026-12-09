@@ -8,8 +8,8 @@ version may change the config format; such changes are listed here.
 ## [Unreleased]
 
 ### Added
-- At startup, chokepoint lists its routes on stderr: method, path, `when` and `name`, in the
-  order they are matched.
+- At startup, chokepoint lists on stderr its routes (method, path and `name`, in the order
+  they are matched) and, under a separate heading, the admin endpoints.
 
 ## [0.4.1] - 2026-12-08
 
