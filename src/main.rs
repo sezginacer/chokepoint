@@ -131,6 +131,7 @@ async fn main() {
         cfg.rate_limit.rps,
         cfg.routes.len()
     );
+    eprint!("{}", route_list(&cfg));
 
     let autostart = cfg.timeline.autostart && !cfg.timeline.steps.is_empty();
     let state = new_state(cfg, config_path);
@@ -176,6 +177,21 @@ fn listen_address(configured: &str, host: Option<&str>, port: Option<u16>) -> St
     let host = host.map_or(configured_host, |h| split_host_port(h).0);
     let port = port.map(|p| p.to_string()).or(configured_port).unwrap_or_else(|| "8080".into());
     format!("{host}:{port}")
+}
+
+/// The routes in matching order, then the admin endpoints, for the startup message.
+fn route_list(cfg: &Config) -> String {
+    let mut out = String::from("routes:\n");
+    for r in &cfg.routes {
+        let method = r.method.as_deref().unwrap_or("*").to_ascii_uppercase();
+        let name = r.name.as_ref().map(|n| format!("  [{n}]")).unwrap_or_default();
+        out += &format!("  {method:<7} {}{name}\n", r.path);
+    }
+    out += "admin (no authentication, keep it private):\n";
+    for (method, path) in admin::ENDPOINTS {
+        out += &format!("  {method:<7} {path}\n");
+    }
+    out
 }
 
 #[derive(Debug, PartialEq)]

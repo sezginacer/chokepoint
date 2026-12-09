@@ -724,7 +724,7 @@ With `log_requests: true`, chokepoint prints one line per request when it ends:
 
 `route` is the matched route, `pod` the pod that served it (with more than one), `response` the route's own response or the variant used (`responses[0]`, …), `outcome` the same names as the metrics, `queue_ms` the wait for a slot, `fault` a network fault. The time is when the request arrived. `-` means it did not apply: a reset sends no status, a rejected request got no pod. It costs some throughput, so keep it for debugging and demos.
 
-With `log_format: json`, each line is a JSON object with the same fields, `null` where the text shows `-`, ready for `jq` or a log pipeline. Only the request log goes to stdout (other messages go to stderr), so to keep it in a file, redirect stdout: `chokepoint config.yaml > requests.log`.
+With `log_format: json`, each line is a JSON object with the same fields, `null` where the text shows `-`, ready for `jq` or a log pipeline. Only the request log goes to stdout (other messages, such as the list of routes and admin endpoints printed at startup, go to stderr), so to keep it in a file, redirect stdout: `chokepoint config.yaml > requests.log`.
 
 ```json
 {"time":"2026-11-30T19:35:36.290Z","method":"GET","target":"/v1/legacy","route":"GET /v1/legacy","pod":1,"response":"default","outcome":"ok","status":null,"queue_ms":0.0,"total_ms":47.6,"fault":"reset"}
