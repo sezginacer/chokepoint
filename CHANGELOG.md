@@ -13,6 +13,9 @@ version may change the config format; such changes are listed here.
 - At startup, chokepoint lists on stderr its routes (method, path and `name`, in the order
   they are matched) and, under a separate heading, the admin endpoints.
 
+### Changed
+- serde 1.0.230 replaces the yanked 1.0.229.
+
 ## [0.4.1] - 2026-12-08
 
 ### Added
