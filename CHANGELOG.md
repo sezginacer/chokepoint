@@ -7,6 +7,8 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-11
+
 ### Changed
 - The route list printed at startup shows each route's `when` again, in a short readable form
   (`when header.soapaction = Register`), so routes that share a path can be told apart.
@@ -170,7 +172,8 @@ The first release.
 - Dockerfile, Docker Compose setup with Prometheus, Makefile, CI with a coverage gate,
   and release binaries for Linux (static) and macOS.
 
-[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/sezginacer/chokepoint/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/sezginacer/chokepoint/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/sezginacer/chokepoint/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/sezginacer/chokepoint/compare/v0.3.3...v0.4.0
