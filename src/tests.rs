@@ -1290,6 +1290,7 @@ async fn startup_lists_the_routes_and_admin_endpoints() {
         routes:
           - { method: get, path: /v1/health }
           - { name: register, method: POST, path: /soap, when: { header.soapaction: Register } }
+          - { method: POST, path: /soap, when: { body: { matches: '<SendStart' }, query.debug: { exists: true } } }
           - { path: /files/* }
         "#,
     )
@@ -1299,7 +1300,8 @@ async fn startup_lists_the_routes_and_admin_endpoints() {
     let list = route_list(&cfg);
     assert!(
         list.starts_with(
-            "routes:\n  GET     /v1/health\n  POST    /soap  [register]\n  *       /files/*\nadmin (no authentication"
+            "routes:\n  GET     /v1/health\n  POST    /soap  when header.soapaction = Register  [register]\n  \
+             POST    /soap  when body matches <SendStart, query.debug exists true\n  *       /files/*\nadmin (no authentication"
         ),
         "{list}"
     );
