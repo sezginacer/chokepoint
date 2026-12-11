@@ -50,7 +50,12 @@ async fn serve(
     let ctx = template::Ctx::new(method.as_str(), uri.path(), uri.query(), &[], headers, body);
     let Some((route, params)) = match_route(&cfg.routes, &ctx) else {
         tally.count(Outcome::NotFound);
-        return error(StatusCode::NOT_FOUND, "no route configured for this path");
+        let msg = if find_route(&cfg.routes, &ctx, false).is_some() {
+            "no route matched this request: a route has this method and path, but its `when` does not hold"
+        } else {
+            "no route configured for this method and path"
+        };
+        return error(StatusCode::NOT_FOUND, msg);
     };
 
     tally.note(|l| l.route = Some(route.key()));
@@ -190,7 +195,16 @@ fn fnv1a(parts: &[&[u8]]) -> u64 {
 
 /// The first route whose method, path and `when` fit the request, with its path parameters.
 pub fn match_route<'a>(routes: &'a [Route], ctx: &template::Ctx) -> Option<(&'a Route, Vec<(String, String)>)> {
-    let fits = |r: &Route| r.compiled.as_ref().is_none_or(|c| crate::matching::all_match(&c.when, ctx));
+    find_route(routes, ctx, true)
+}
+
+/// `match_route`, optionally ignoring `when`: to explain a 404.
+fn find_route<'a>(
+    routes: &'a [Route],
+    ctx: &template::Ctx,
+    check_when: bool,
+) -> Option<(&'a Route, Vec<(String, String)>)> {
+    let fits = |r: &Route| !check_when || r.compiled.as_ref().is_none_or(|c| crate::matching::all_match(&c.when, ctx));
     let segs: Vec<&str> = ctx.path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
     'routes: for r in routes {
         if let Some(m) = &r.method {

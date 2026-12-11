@@ -250,7 +250,7 @@ The generated config is validated before it is written. Recursive schemas stop a
 
 ```mermaid
 flowchart TD
-    A([request]) --> R{route<br>matches?}
+    A([request]) --> R{route matches?<br>method, path, when}
     R -- no --> N404[404]
     R -- yes --> L{within<br>rate limits?}
     L -- no --> N429[429 + Retry-After]
@@ -494,7 +494,7 @@ A variant takes any field it does not set from the route. Its `headers` are adde
 | `{ matches: 'regex' }` | matches the regular expression |
 | `{ exists: true }`, `{ exists: false }` | is present and not `null`, or not |
 
-Several matchers in one object must all hold: `{ gte: 100, lt: 500 }`.
+Several matchers in one object must all hold: `{ gte: 100, lt: 500 }`. For "this or that" on one value, use `in` or a regex alternation (`matches: 'a|b'`). There is no OR across different values: write two variants with the same response; the first that matches wins.
 
 > [!TIP]
 > Regular expressions use Rust's `regex` crate, which runs in linear time, so a pattern cannot be made slow by the input. Matchers are checked when the config loads, like templates.
@@ -538,6 +538,8 @@ routes:
     errors: { hang_rate: 1, hang_ms: 30000 }       # only this operation hangs
   - path: /soap                                    # everything else
 ```
+
+A request that no route fits gets `404`, and the error says when a route had its method and path but its `when` did not hold. To answer everything else, put a route without `when` last, as above.
 
 A route's `when` uses the same matchers as a variant's, except `path.<name>`: path parameters belong to the route that matched, so use them in a variant's `when`.
 
@@ -765,10 +767,10 @@ One process on an Apple M1 Pro, with the load generator on the same machine (so 
 
 | | |
 |---|---|
-| Throughput, simple route | 83,400 requests/s |
-| With templates and variant conditions | 67,900 requests/s |
-| Added latency, at 2,000 requests/s | 1 to 2.5 ms over the configured 50 ms (p50 51.1 ms, p99 52.4 ms) |
-| Slow requests held at once | 10,000+ with a 1 s latency, about 40 KB each |
+| Throughput, simple route | 89,400 requests/s |
+| With templates and variant conditions | 67,300 requests/s |
+| Added latency, at 2,000 requests/s | 1 to 1.5 ms over the configured 50 ms (p50 51.1 ms, p99 51.4 ms) |
+| Slow requests held at once | about 9,500 with a 1 s latency, about 45 KB each |
 
 The dependencies chokepoint stands in for usually handle tens to hundreds of requests at once, so a single process is rarely the bottleneck. Method, caveats and commands: [`bench/`](bench/README.md).
 

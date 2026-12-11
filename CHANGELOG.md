@@ -7,6 +7,14 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-11
+
+### Changed
+- A 404 for a request that matched a route's method and path but not its `when` now says
+  so, instead of "no route configured for this path".
+- README: benchmark numbers measured again with 0.4.4; how to OR across different values,
+  and how unmatched requests are answered.
+
 ## [0.4.4] - 2026-12-11
 
 ### Changed
@@ -187,7 +195,8 @@ The first release.
 - Dockerfile, Docker Compose setup with Prometheus, Makefile, CI with a coverage gate,
   and release binaries for Linux (static) and macOS.
 
-[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.4.5...HEAD
+[0.4.5]: https://github.com/sezginacer/chokepoint/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/sezginacer/chokepoint/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/sezginacer/chokepoint/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/sezginacer/chokepoint/compare/v0.4.1...v0.4.2
