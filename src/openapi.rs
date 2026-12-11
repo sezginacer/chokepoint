@@ -74,6 +74,10 @@ pub fn to_config(spec: &Value) -> Result<Value, String> {
         for method in METHODS {
             let Some(op) = item.get(method) else { continue };
             let route_path = format!("{prefix}{}", convert_path(raw_path));
+            if crate::config::is_admin_path(&route_path) {
+                eprintln!("skipped {} {route_path}: the path belongs to chokepoint's admin API", method.to_uppercase());
+                continue;
+            }
             let params: Vec<String> =
                 route_path.split('/').filter_map(|s| s.strip_prefix(':')).map(str::to_string).collect();
             routes.push((sort_key(&route_path), generator.route(method, &route_path, op, &params)));

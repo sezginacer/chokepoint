@@ -12,6 +12,8 @@ use std::collections::HashMap;
 pub struct CompiledResponse {
     /// Which response this is, for the request log: `default` or `responses[<i>]`.
     pub label: String,
+    /// 0 for the route's own response, i + 1 for `responses[i]`; indexes its counter.
+    pub index: usize,
     pub status: u16,
     pub content_type: String,
     pub escape: Escape,
@@ -90,6 +92,7 @@ fn compile_response(
     HeaderValue::from_str(content_type).map_err(|_| format!("{what}: bad content_type"))?;
     Ok(CompiledResponse {
         label: "default".into(),
+        index: 0,
         status,
         content_type: content_type.to_string(),
         escape,
@@ -139,6 +142,7 @@ pub fn compile_route(r: &Route) -> Result<CompiledRoute, String> {
         };
         let mut compiled = compile_response(&what, &params, &echo, spec)?;
         compiled.label = format!("responses[{i}]");
+        compiled.index = i + 1;
         match (&v.when, v.weight) {
             (Some(when), None) => {
                 conditional.push((matching::compile(when, &params).map_err(|e| format!("{what}: {e}"))?, compiled))

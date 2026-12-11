@@ -432,6 +432,13 @@ fn check_errors(e: &Errors) -> Result<(), String> {
     Ok(())
 }
 
+/// `/metrics` and `/__admin/...` belong to the admin API, which answers them before any
+/// route, so a route there would never match.
+pub fn is_admin_path(path: &str) -> bool {
+    let p = path.trim_matches('/');
+    p == "metrics" || p == "__admin" || p.starts_with("__admin/")
+}
+
 impl Config {
     /// Checks values and sorts the load curve. Call before using a new config.
     pub fn validate(mut self) -> Result<Self, String> {
@@ -458,6 +465,9 @@ impl Config {
             if !r.path.starts_with('/') {
                 return Err(format!("route path must start with '/': {}", r.path));
             }
+            if is_admin_path(&r.path) {
+                return Err(format!("route path {} is reserved for chokepoint's admin API", r.path));
+            }
             if let Some(c) = &r.capacity {
                 check_capacity(&format!("route {} capacity", r.path), c)?;
             }
@@ -475,6 +485,7 @@ impl Config {
                 check_network(n).map_err(|e| format!("route {} network: {e}", r.path))?;
             }
             r.compiled = Some(Arc::new(response::compile_route(r)?));
+            r.state.stats.count_responses(1 + r.responses.len());
         }
         self.load_curve.sort_by_key(|s| s.above_inflight);
         let mut timeline = std::mem::take(&mut self.timeline);
@@ -519,6 +530,7 @@ impl Config {
             if let Some(o) = old.routes.iter().find(|o| o.key() == key) {
                 r.state = o.state.clone();
             }
+            r.state.stats.count_responses(1 + r.responses.len());
             r.state.max_concurrency.store(r.capacity.as_ref().map_or(0, |c| c.max_concurrency), SeqCst);
         }
     }

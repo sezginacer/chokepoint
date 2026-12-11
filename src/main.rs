@@ -143,6 +143,11 @@ async fn main() {
         eprintln!("cannot listen on {listen}: {e}");
         std::process::exit(1);
     });
+    // Small responses go out at once instead of waiting for the previous one's ACK (Nagle),
+    // which stalls pipelined clients and would blur the timing of `bytes_per_sec` bodies.
+    let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
+        let _ = tcp.set_nodelay(true); // best effort: the connection works either way
+    });
     axum::serve(listener, app).await.unwrap();
 }
 
@@ -184,7 +189,7 @@ fn route_list(cfg: &Config) -> String {
     let mut out = String::from("routes:\n");
     for r in &cfg.routes {
         let method = r.method.as_deref().unwrap_or("*").to_ascii_uppercase();
-        let when = r.when.as_ref().map(|w| format!("  when {}", readable_when(w))).unwrap_or_default();
+        let when = r.when.as_ref().map(|w| format!("  ({})", readable_when(w))).unwrap_or_default();
         let name = r.name.as_ref().map(|n| format!("  [{n}]")).unwrap_or_default();
         out += &format!("  {method:<7} {}{when}{name}\n", r.path);
     }

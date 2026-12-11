@@ -1300,8 +1300,8 @@ async fn startup_lists_the_routes_and_admin_endpoints() {
     let list = route_list(&cfg);
     assert!(
         list.starts_with(
-            "routes:\n  GET     /v1/health\n  POST    /soap  when header.soapaction = Register  [register]\n  \
-             POST    /soap  when body matches <SendStart, query.debug exists true\n  *       /files/*\nadmin (no authentication"
+            "routes:\n  GET     /v1/health\n  POST    /soap  (header.soapaction = Register)  [register]\n  \
+             POST    /soap  (body matches <SendStart, query.debug exists true)\n  *       /files/*\nadmin (no authentication"
         ),
         "{list}"
     );
@@ -1316,6 +1316,36 @@ async fn startup_lists_the_routes_and_admin_endpoints() {
             ![StatusCode::NOT_FOUND, StatusCode::METHOD_NOT_ALLOWED].contains(&r.status),
             "{method} {path}: {}",
             r.status
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn response_counts_survive_a_change_that_adds_variants() {
+    let st = state("routes: [{ path: /a, responses: [{ when: { query.v: '1' }, status: 201 }] }]");
+    get(&st, "/a").await;
+    get(&st, "/a?v=1").await;
+    let patch = r#"{"routes":[{"path":"/a","responses":[{"when":{"query.v":"1"},"status":201},{"when":{"query.v":"2"},"status":202}]}]}"#;
+    assert_eq!(call(&st, "PATCH", "/__admin/config", &[], patch).await.status, StatusCode::OK);
+    assert_eq!(get(&st, "/a?v=2").await.status, StatusCode::ACCEPTED);
+    let s = get(&st, "/__admin/stats").await.json();
+    assert_eq!(
+        s["routes"]["* /a"]["responses"],
+        serde_json::json!({ "default": 1, "responses[0]": 1, "responses[1]": 1 })
+    );
+}
+
+#[test]
+fn admin_paths_cannot_be_routes() {
+    for path in ["/metrics", "/metrics/", "/__admin", "/__admin/config", "/__admin/anything/else"] {
+        let e =
+            yaml_serde::from_str::<Config>(&format!("routes: [{{ path: '{path}' }}]")).unwrap().validate().unwrap_err();
+        assert!(e.contains("reserved for chokepoint's admin API"), "{path}: {e}");
+    }
+    for path in ["/metrics/orders", "/v1/metrics", "/admin"] {
+        assert!(
+            yaml_serde::from_str::<Config>(&format!("routes: [{{ path: '{path}' }}]")).unwrap().validate().is_ok(),
+            "{path}"
         );
     }
 }

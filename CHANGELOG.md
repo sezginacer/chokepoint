@@ -7,6 +7,21 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-11
+
+### Changed
+- Faster under load. Counting which response answered used a per-route lock and allocated
+  a string on every request; it now uses one atomic counter per response. Requests with no
+  delay no longer register a zero-length timer. Accepted connections set `TCP_NODELAY`, so
+  small responses are not held back by Nagle's algorithm (this mattered most for pipelined
+  clients).
+- The startup route list shows a route's `when` in parentheses:
+  `/soap  (header.soapaction = Register)`.
+
+### Fixed
+- A route on `/metrics` or under `/__admin/` is refused. The admin API answers those paths
+  first, so such a route was accepted but never matched. `chokepoint import` skips them.
+
 ## [0.4.3] - 2026-12-11
 
 ### Changed
@@ -172,7 +187,8 @@ The first release.
 - Dockerfile, Docker Compose setup with Prometheus, Makefile, CI with a coverage gate,
   and release binaries for Linux (static) and macOS.
 
-[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/sezginacer/chokepoint/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/sezginacer/chokepoint/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/sezginacer/chokepoint/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/sezginacer/chokepoint/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/sezginacer/chokepoint/compare/v0.4.0...v0.4.1
