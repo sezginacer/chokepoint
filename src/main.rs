@@ -189,7 +189,7 @@ fn route_list(cfg: &Config) -> String {
     let mut out = String::from("routes:\n");
     for r in &cfg.routes {
         let method = r.method.as_deref().unwrap_or("*").to_ascii_uppercase();
-        let when = r.when.as_ref().map(|w| format!("  when {}", readable_when(w))).unwrap_or_default();
+        let when = r.when.as_ref().map(|w| format!("  ({})", readable_when(w))).unwrap_or_default();
         let name = r.name.as_ref().map(|n| format!("  [{n}]")).unwrap_or_default();
         out += &format!("  {method:<7} {}{when}{name}\n", r.path);
     }
