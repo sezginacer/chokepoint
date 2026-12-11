@@ -7,6 +7,11 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+### Changed
+- Rate limits no longer take a lock. The service-wide and per-route limits were a token
+  bucket behind a mutex that every request locked, rejected ones included. They are now
+  GCRA on one atomic value, with the same rps and burst behaviour.
+
 ## [0.4.5] - 2026-12-11
 
 ### Changed

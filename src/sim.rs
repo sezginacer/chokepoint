@@ -5,8 +5,7 @@
 use crate::config::{Balancer, Capacity, Latency, LoadStep, RateLimit};
 use rand_distr::{Distribution, LogNormal, Normal};
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -140,12 +139,18 @@ pub fn pick_pod(balancer: Balancer, pods: &[Arc<PodState>], next: &AtomicUsize) 
 
 // ---------- rate limit ----------
 
+/// A token bucket as GCRA: one atomic "theoretical arrival time" instead of a lock, so
+/// requests on different cores do not wait for each other. Same rps and burst behaviour.
 #[derive(Debug)]
-pub struct TokenBucket(Mutex<(f64, std::time::Instant)>);
+pub struct TokenBucket {
+    origin: std::time::Instant,
+    /// When the bucket would be full again, in nanoseconds after `origin`. 0 = full now.
+    tat_ns: AtomicU64,
+}
 
 impl Default for TokenBucket {
     fn default() -> Self {
-        Self(Mutex::new((f64::INFINITY, std::time::Instant::now())))
+        Self { origin: std::time::Instant::now(), tat_ns: AtomicU64::new(0) }
     }
 }
 
@@ -155,16 +160,18 @@ impl TokenBucket {
             return true;
         }
         let burst = if rl.burst > 0.0 { rl.burst } else { rl.rps.max(1.0) };
-        let mut g = self.0.lock().unwrap();
-        let now = std::time::Instant::now();
-        let refill = now.duration_since(g.1).as_secs_f64() * rl.rps;
-        g.0 = (g.0 + refill).min(burst);
-        g.1 = now;
-        if g.0 >= 1.0 {
-            g.0 -= 1.0;
-            true
-        } else {
-            false
+        let interval = 1e9 / rl.rps; // nanoseconds one token takes to refill
+        let now = self.origin.elapsed().as_nanos() as f64;
+        let mut tat = self.tat_ns.load(Ordering::Acquire);
+        loop {
+            let next = (tat as f64).max(now) + interval;
+            if next - now > burst * interval {
+                return false; // fewer than one token left
+            }
+            match self.tat_ns.compare_exchange_weak(tat, next as u64, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(current) => tat = current,
+            }
         }
     }
 }
@@ -335,6 +342,22 @@ mod tests {
         assert!(!b.try_take(&rl));
         std::thread::sleep(Duration::from_millis(5));
         assert!(b.try_take(&rl));
+    }
+
+    #[test]
+    fn token_bucket_under_contention_admits_exactly_the_burst() {
+        // Almost no refill during the test, so exactly `burst` takes may succeed, however
+        // the threads interleave.
+        let rl = RateLimit { rps: 0.001, burst: 500.0, status: 429 };
+        let b = Arc::new(TokenBucket::default());
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (b, rl) = (b.clone(), rl.clone());
+                std::thread::spawn(move || (0..1000).filter(|_| b.try_take(&rl)).count())
+            })
+            .collect();
+        let taken: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        assert_eq!(taken, 500);
     }
 
     #[test]
