@@ -7,6 +7,12 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+### Changed
+- A 404 for a request that matched a route's method and path but not its `when` now says
+  so, instead of "no route configured for this path".
+- README: benchmark numbers measured again with 0.4.4; how to OR across different values,
+  and how unmatched requests are answered.
+
 ## [0.4.4] - 2026-12-11
 
 ### Changed
