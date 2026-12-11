@@ -1349,3 +1349,15 @@ fn admin_paths_cannot_be_routes() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn not_found_says_whether_a_when_did_not_hold() {
+    let st = state("routes: [{ method: POST, path: /soap, when: { header.soapaction: Register } }]");
+    let r = call(&st, "POST", "/soap", &[("SOAPAction", "Other")], "").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(r.json()["error"].as_str().unwrap().contains("its `when` does not hold"), "{}", r.body);
+    for (method, path) in [("GET", "/soap"), ("POST", "/other")] {
+        let r = call(&st, method, path, &[], "").await;
+        assert_eq!(r.json()["error"], "no route configured for this method and path", "{method} {path}");
+    }
+}
