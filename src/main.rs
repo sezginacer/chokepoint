@@ -143,6 +143,11 @@ async fn main() {
         eprintln!("cannot listen on {listen}: {e}");
         std::process::exit(1);
     });
+    // Small responses go out at once instead of waiting for the previous one's ACK (Nagle),
+    // which stalls pipelined clients and would blur the timing of `bytes_per_sec` bodies.
+    let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
+        let _ = tcp.set_nodelay(true); // best effort: the connection works either way
+    });
     axum::serve(listener, app).await.unwrap();
 }
 
