@@ -127,7 +127,10 @@ async fn serve(
     let hang = roll < errors.hang_rate;
     let wait = if hang { Duration::from_millis(errors.hang_ms) } else { Duration::from_secs_f64(delay_ms / 1000.0) };
     let slots = (route_permit, pod_permit);
-    let _slots = if cfg.abandoned_requests == Abandoned::Finish {
+    let _slots = if wait.is_zero() {
+        // No timer: registering one costs a lock in tokio's timer, for nothing.
+        Some(slots)
+    } else if cfg.abandoned_requests == Abandoned::Finish {
         // The work runs in its own task that owns the slots: if the client goes away and
         // this handler is dropped, the task still runs to the end and only then frees them.
         let work = tokio::spawn(async move {
