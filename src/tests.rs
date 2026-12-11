@@ -1334,3 +1334,18 @@ async fn response_counts_survive_a_change_that_adds_variants() {
         serde_json::json!({ "default": 1, "responses[0]": 1, "responses[1]": 1 })
     );
 }
+
+#[test]
+fn admin_paths_cannot_be_routes() {
+    for path in ["/metrics", "/metrics/", "/__admin", "/__admin/config", "/__admin/anything/else"] {
+        let e =
+            yaml_serde::from_str::<Config>(&format!("routes: [{{ path: '{path}' }}]")).unwrap().validate().unwrap_err();
+        assert!(e.contains("reserved for chokepoint's admin API"), "{path}: {e}");
+    }
+    for path in ["/metrics/orders", "/v1/metrics", "/admin"] {
+        assert!(
+            yaml_serde::from_str::<Config>(&format!("routes: [{{ path: '{path}' }}]")).unwrap().validate().is_ok(),
+            "{path}"
+        );
+    }
+}

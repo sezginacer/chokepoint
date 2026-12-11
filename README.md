@@ -331,7 +331,7 @@ routes:
 | `timeline` | `autostart`, `steps[]` (`at`, `patch` or `reset`) | `true`, empty | [Scheduled config changes](#%EF%B8%8F-timeline) |
 | `routes[]` | `name` | none | A short name for the route in metrics, stats and the request log, such as `register`. Must be unique |
 | | `method` | any | HTTP method, or `*` |
-| | `path` | `/*` | `:name` captures a segment; a trailing `*` matches the rest |
+| | `path` | `/*` | `:name` captures a segment; a trailing `*` matches the rest. `/metrics` and `/__admin/...` belong to the admin API and are refused; `chokepoint import` skips them |
 | | `when` | none | Conditions the request must also meet, as in [variants](#-response-variants). Routes are tried in order, so several can share a path; see [One address, many operations](#one-address-many-operations) |
 | | `random_key` | none | A template such as `'{{body.orderId}}'`: requests with the same value get the same random draws; see [Repeatable randomness](#repeatable-randomness) |
 | | `status`, `content_type` | `200`, `application/json` | The response status and type. A `json` content type turns on JSON escaping in templates |

@@ -432,6 +432,13 @@ fn check_errors(e: &Errors) -> Result<(), String> {
     Ok(())
 }
 
+/// `/metrics` and `/__admin/...` belong to the admin API, which answers them before any
+/// route, so a route there would never match.
+pub fn is_admin_path(path: &str) -> bool {
+    let p = path.trim_matches('/');
+    p == "metrics" || p == "__admin" || p.starts_with("__admin/")
+}
+
 impl Config {
     /// Checks values and sorts the load curve. Call before using a new config.
     pub fn validate(mut self) -> Result<Self, String> {
@@ -457,6 +464,9 @@ impl Config {
             }
             if !r.path.starts_with('/') {
                 return Err(format!("route path must start with '/': {}", r.path));
+            }
+            if is_admin_path(&r.path) {
+                return Err(format!("route path {} is reserved for chokepoint's admin API", r.path));
             }
             if let Some(c) = &r.capacity {
                 check_capacity(&format!("route {} capacity", r.path), c)?;

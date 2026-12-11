@@ -660,3 +660,17 @@ fn number_helpers() {
     assert_eq!(pick(&[json!({ "o": 1 })], true), "{\"o\":1}");
     assert_eq!(pick(&[json!("x")], false), "{{random.pick('x')}}");
 }
+
+#[test]
+fn admin_paths_are_skipped() {
+    let spec = r#"
+openapi: 3.0.0
+info: { title: T, version: "1" }
+paths:
+  /metrics: { get: { responses: { "200": { description: ok } } } }
+  /orders: { get: { responses: { "200": { description: ok } } } }
+"#;
+    let cfg = load(&import(spec, "x").unwrap());
+    let paths: Vec<&str> = cfg.routes.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["/orders"], "/metrics would never be reached, so it is left out");
+}
