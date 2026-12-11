@@ -7,6 +7,10 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+### Changed
+- The route list printed at startup shows each route's `when` again, in a short readable form
+  (`when header.soapaction = Register`), so routes that share a path can be told apart.
+
 ## [0.4.2] - 2026-12-09
 
 ### Added

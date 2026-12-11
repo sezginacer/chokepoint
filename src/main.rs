@@ -184,14 +184,28 @@ fn route_list(cfg: &Config) -> String {
     let mut out = String::from("routes:\n");
     for r in &cfg.routes {
         let method = r.method.as_deref().unwrap_or("*").to_ascii_uppercase();
+        let when = r.when.as_ref().map(|w| format!("  when {}", readable_when(w))).unwrap_or_default();
         let name = r.name.as_ref().map(|n| format!("  [{n}]")).unwrap_or_default();
-        out += &format!("  {method:<7} {}{name}\n", r.path);
+        out += &format!("  {method:<7} {}{when}{name}\n", r.path);
     }
     out += "admin (no authentication, keep it private):\n";
     for (method, path) in admin::ENDPOINTS {
         out += &format!("  {method:<7} {path}\n");
     }
     out
+}
+
+/// A route's `when` as `header.soapaction = Register, body matches <SendStart`: shorter than
+/// JSON, and without its escaped quotes.
+fn readable_when(when: &serde_json::Map<String, serde_json::Value>) -> String {
+    let text = |v: &serde_json::Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    let one = |src: &str, m: &serde_json::Value| match m {
+        serde_json::Value::Object(ops) => {
+            ops.iter().map(|(op, arg)| format!("{src} {op} {}", text(arg))).collect::<Vec<_>>().join(", ")
+        }
+        v => format!("{src} = {}", text(v)),
+    };
+    when.iter().map(|(src, m)| one(src, m)).collect::<Vec<_>>().join(", ")
 }
 
 #[derive(Debug, PartialEq)]
