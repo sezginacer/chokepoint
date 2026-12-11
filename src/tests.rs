@@ -1319,3 +1319,18 @@ async fn startup_lists_the_routes_and_admin_endpoints() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn response_counts_survive_a_change_that_adds_variants() {
+    let st = state("routes: [{ path: /a, responses: [{ when: { query.v: '1' }, status: 201 }] }]");
+    get(&st, "/a").await;
+    get(&st, "/a?v=1").await;
+    let patch = r#"{"routes":[{"path":"/a","responses":[{"when":{"query.v":"1"},"status":201},{"when":{"query.v":"2"},"status":202}]}]}"#;
+    assert_eq!(call(&st, "PATCH", "/__admin/config", &[], patch).await.status, StatusCode::OK);
+    assert_eq!(get(&st, "/a?v=2").await.status, StatusCode::ACCEPTED);
+    let s = get(&st, "/__admin/stats").await.json();
+    assert_eq!(
+        s["routes"]["* /a"]["responses"],
+        serde_json::json!({ "default": 1, "responses[0]": 1, "responses[1]": 1 })
+    );
+}

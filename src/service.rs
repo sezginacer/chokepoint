@@ -105,7 +105,7 @@ async fn serve(
         ctx.reseed(seed);
     }
     let chosen = compiled.select(&ctx);
-    route.state.stats.chose(&chosen.label);
+    route.state.stats.chose(chosen.index);
     tally.note(|l| l.response = Some(chosen.label.clone()));
 
     // A pod override wins: a sick pod is slow or faulty for every route it serves.

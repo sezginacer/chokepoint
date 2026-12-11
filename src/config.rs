@@ -475,6 +475,7 @@ impl Config {
                 check_network(n).map_err(|e| format!("route {} network: {e}", r.path))?;
             }
             r.compiled = Some(Arc::new(response::compile_route(r)?));
+            r.state.stats.count_responses(1 + r.responses.len());
         }
         self.load_curve.sort_by_key(|s| s.above_inflight);
         let mut timeline = std::mem::take(&mut self.timeline);
@@ -519,6 +520,7 @@ impl Config {
             if let Some(o) = old.routes.iter().find(|o| o.key() == key) {
                 r.state = o.state.clone();
             }
+            r.state.stats.count_responses(1 + r.responses.len());
             r.state.max_concurrency.store(r.capacity.as_ref().map_or(0, |c| c.max_concurrency), SeqCst);
         }
     }

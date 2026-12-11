@@ -7,8 +7,8 @@ use crate::config::{Config, Route};
 use crate::sim::PodState;
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::time::Duration;
 
 /// How a request ended. Every request is counted under exactly one outcome.
@@ -130,8 +130,9 @@ impl Histogram {
 #[derive(Debug, Default)]
 pub struct RouteStats {
     outcomes: [AtomicU64; Outcome::ALL.len()],
-    /// Requests per chosen response (`default`, `responses[0]`, ...); bounded by the config.
-    responses: Mutex<BTreeMap<String, u64>>,
+    /// Requests per chosen response, by `CompiledResponse::index`: 0 is `default`, i + 1 is
+    /// `responses[i]`. Plain atomics, so the hot path takes no lock and allocates nothing.
+    responses: arc_swap::ArcSwap<Vec<AtomicU64>>,
     pub latency: Histogram,
 }
 
@@ -140,8 +141,21 @@ impl RouteStats {
         self.outcomes[o as usize].fetch_add(1, SeqCst);
     }
 
-    pub fn chose(&self, label: &str) {
-        *self.responses.lock().unwrap().entry(label.to_string()).or_default() += 1;
+    pub fn chose(&self, index: usize) {
+        if let Some(c) = self.responses.load().get(index) {
+            c.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Makes room to count `n` responses. Called when a config is loaded, not per request.
+    pub fn count_responses(&self, n: usize) {
+        let current = self.responses.load();
+        if current.len() < n {
+            // shortcut: a request counted on the old list while it is copied is lost; this
+            // happens only when a config change adds variants, so it is not worth a lock.
+            let grown = (0..n).map(|i| AtomicU64::new(current.get(i).map_or(0, |c| c.load(Relaxed)))).collect();
+            self.responses.store(Arc::new(grown));
+        }
     }
 
     /// Outcomes that happened at least once.
@@ -149,8 +163,11 @@ impl RouteStats {
         Outcome::ALL.into_iter().map(|o| (o.name(), self.outcomes[o as usize].load(SeqCst))).filter(|(_, n)| *n > 0)
     }
 
+    /// Counts by label, for responses chosen at least once.
     pub fn responses(&self) -> BTreeMap<String, u64> {
-        self.responses.lock().unwrap().clone()
+        let label = |i: usize| if i == 0 { "default".to_string() } else { format!("responses[{}]", i - 1) };
+        let counts = self.responses.load();
+        counts.iter().enumerate().map(|(i, c)| (label(i), c.load(Relaxed))).filter(|(_, n)| *n > 0).collect()
     }
 }
 
