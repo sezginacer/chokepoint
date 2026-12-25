@@ -7,6 +7,19 @@ version may change the config format; such changes are listed here.
 
 ## [Unreleased]
 
+### Added
+- `chokepoint check <config.yaml>` validates a config file (including `body_file` and
+  `timeline` steps) without starting the server.
+- Per-route queue wait histogram: `chokepoint_route_queue_wait_seconds{route}`.
+- Startup and `check` warn when an earlier route without `when` shadows a later route so it
+  can never match.
+
+### Changed
+- Requests without `seed` or `random_key` no longer initialize a per-request `StdRng` behind
+  a mutex; they draw straight from `rand::rng()`.
+- Template quoted literals (`default:`, `random.pick`, `capture:`) now support escaped
+  quotes (`\'` / `\"`) and `\\`, while leaving other backslash escapes such as `\d` intact.
+
 ## [0.4.7] - 2026-12-23
 
 ### Changed

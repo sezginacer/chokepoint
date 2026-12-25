@@ -105,6 +105,9 @@ async fn main() {
     if args.first().map(String::as_str) == Some("import") {
         std::process::exit(run_import(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("check") {
+        std::process::exit(run_check(&args[1..]));
+    }
     let run = match parse_run_args(&args) {
         Ok(Cli::Help) => return println!("{USAGE}"),
         Ok(Cli::Version) => return println!("chokepoint {}", env!("CARGO_PKG_VERSION")),
@@ -132,6 +135,9 @@ async fn main() {
         cfg.routes.len()
     );
     eprint!("{}", route_list(&cfg));
+    for warning in shadow_warnings(&cfg) {
+        eprintln!("warning: {warning}");
+    }
 
     let autostart = cfg.timeline.autostart && !cfg.timeline.steps.is_empty();
     let state = new_state(cfg, config_path);
@@ -155,6 +161,7 @@ const USAGE: &str = "chokepoint: simulates an external service for load testing
 
 Usage:
   chokepoint [config.yaml] [options]     run the service (without a config: defaults, no routes)
+  chokepoint check <config.yaml>         validate a config file (including body_file and timeline) and exit
   chokepoint import <spec.yaml> [-o out.yaml] [--force]
                                          write a config from an OpenAPI 3 or Swagger 2 spec;
                                          --force overwrites an existing file
@@ -258,6 +265,73 @@ fn parse_run_args(args: &[String]) -> Result<Cli, String> {
         }
     }
     Ok(Cli::Run(run))
+}
+
+/// Warnings for routes that can never match because an earlier route without `when`
+/// matches every method and path they match.
+fn shadow_warnings(cfg: &Config) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (i, later) in cfg.routes.iter().enumerate() {
+        if let Some(earlier) = cfg.routes[..i].iter().find(|e| shadows(e, later)) {
+            warnings.push(format!(
+                "route '{}' is shadowed by earlier route '{}' and will never match",
+                later.key(),
+                earlier.key()
+            ));
+        }
+    }
+    warnings
+}
+
+fn shadows(earlier: &config::Route, later: &config::Route) -> bool {
+    if earlier.when.is_some() {
+        return false;
+    }
+    let method_covered = match earlier.method.as_deref() {
+        None | Some("*") => true,
+        Some(em) => later.method.as_deref().is_some_and(|lm| em.eq_ignore_ascii_case(lm)),
+    };
+    method_covered && path_covers(&earlier.path, &later.path)
+}
+
+fn path_covers(earlier: &str, later: &str) -> bool {
+    let a: Vec<&str> = earlier.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let b: Vec<&str> = later.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    for (i, seg) in a.iter().enumerate() {
+        if *seg == "*" && i == a.len() - 1 {
+            return true;
+        }
+        let Some(other) = b.get(i) else { return false };
+        if seg.starts_with(':') {
+            if *other == "*" && i == b.len() - 1 {
+                return false;
+            }
+        } else if seg != other {
+            return false;
+        }
+    }
+    a.len() == b.len()
+}
+
+/// `chokepoint check <config.yaml>`; returns the exit code.
+fn run_check(args: &[String]) -> i32 {
+    let [path] = args else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    match load_file(Path::new(path)) {
+        Ok(cfg) => {
+            for w in shadow_warnings(&cfg) {
+                eprintln!("warning: {w}");
+            }
+            println!("{path}: ok ({} routes, {} timeline steps)", cfg.routes.len(), cfg.timeline.steps.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
 }
 
 /// `chokepoint import spec.yaml [-o out.yaml] [--force]`; returns the exit code.

@@ -1130,6 +1130,8 @@ async fn stats_and_metrics_per_route_and_response() {
         format!("chokepoint_route_responses_total{{{label},response=\"responses[0]\"}} 1"),
         format!("chokepoint_route_response_seconds_count{{{label}}} 2"),
         format!("chokepoint_route_response_seconds_bucket{{{label},le=\"+Inf\"}} 2"),
+        format!("chokepoint_route_queue_wait_seconds_count{{{label}}} 2"),
+        format!("chokepoint_route_queue_wait_seconds_bucket{{{label},le=\"+Inf\"}} 2"),
         "chokepoint_route_requests_total{route=\"* /other\",outcome=\"ok\"} 1".to_string(),
     ] {
         assert!(m.lines().any(|l| l == line), "missing line: {line}\n{m}");
@@ -1360,4 +1362,46 @@ async fn not_found_says_whether_a_when_did_not_hold() {
         let r = call(&st, method, path, &[], "").await;
         assert_eq!(r.json()["error"], "no route configured for this method and path", "{method} {path}");
     }
+}
+
+#[test]
+fn detects_shadowed_routes() {
+    let warnings = |yaml: &str| {
+        let cfg = yaml_serde::from_str::<Config>(yaml).unwrap().validate().unwrap();
+        shadow_warnings(&cfg)
+    };
+    assert_eq!(
+        warnings("routes: [{ method: GET, path: /v1/* }, { method: GET, path: /v1/orders }]"),
+        vec!["route 'GET /v1/orders' is shadowed by earlier route 'GET /v1/*' and will never match"]
+    );
+    assert_eq!(warnings("routes: [{ path: /v1/:id }, { method: GET, path: /v1/latest }]").len(), 1);
+    assert_eq!(warnings("routes: [{ path: /v1/:a }, { path: /v1/:b }]").len(), 1);
+
+    // Safe orderings and cases where later routes remain reachable.
+    for ok in [
+        "routes: [{ method: GET, path: /v1/latest }, { method: GET, path: /v1/:id }]",
+        "routes: [{ method: POST, path: /soap, when: { header.soapaction: A } }, { method: POST, path: /soap }]",
+        "routes: [{ method: POST, path: /v1/orders }, { method: GET, path: /v1/orders }]",
+        "routes: [{ method: GET, path: /v1/orders }, { path: /v1/orders }]",
+        "routes: [{ path: /v1/:id }, { path: /v1/* }]",
+        "routes: [{ path: /v1/a/b }, { path: /v1/a }]",
+        "routes: [{ path: /v1/a }, { path: /v1/a/b }]",
+        "routes: [{ path: /v1/a }, { path: /v1/b }]",
+    ] {
+        assert!(warnings(ok).is_empty(), "{ok}: {:?}", warnings(ok));
+    }
+}
+
+#[test]
+fn check_command() {
+    assert_eq!(run_check(&[]), 2);
+    assert_eq!(run_check(&["a.yaml".into(), "b.yaml".into()]), 2);
+    assert_eq!(run_check(&["/no/such/chokepoint-config.yaml".into()]), 1);
+
+    let path = std::env::temp_dir().join(format!("chokepoint-check-{}.yaml", std::process::id()));
+    std::fs::write(&path, "routes:\n  - path: /v1/*\n  - path: /v1/orders\n").unwrap();
+    assert_eq!(run_check(&[path.to_string_lossy().into_owned()]), 0);
+    std::fs::write(&path, "unknown_field: true\n").unwrap();
+    assert_eq!(run_check(&[path.to_string_lossy().into_owned()]), 1);
+    std::fs::remove_file(&path).unwrap();
 }
