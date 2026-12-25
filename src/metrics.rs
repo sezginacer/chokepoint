@@ -134,6 +134,7 @@ pub struct RouteStats {
     /// `responses[i]`. Plain atomics, so the hot path takes no lock and allocates nothing.
     responses: arc_swap::ArcSwap<Vec<AtomicU64>>,
     pub latency: Histogram,
+    pub queue_wait: Histogram,
 }
 
 impl RouteStats {
@@ -344,6 +345,11 @@ impl Metrics {
         );
         for r in cfg.routes.iter().filter(|r| !r.state.stats.latency.is_empty()) {
             r.state.stats.latency.render_series(name, &format!("route=\"{}\",", label(&r.key())), &mut out);
+        }
+        let name = "chokepoint_route_queue_wait_seconds";
+        let _ = writeln!(out, "# HELP {name} Time spent waiting for a slot, by route.\n# TYPE {name} histogram");
+        for r in cfg.routes.iter().filter(|r| !r.state.stats.queue_wait.is_empty()) {
+            r.state.stats.queue_wait.render_series(name, &format!("route=\"{}\",", label(&r.key())), &mut out);
         }
 
         self.latency.render(

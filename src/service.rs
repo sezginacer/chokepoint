@@ -97,8 +97,10 @@ async fn serve(
         Ok(p) => p,
         Err(e) => return reject(tally, Scope::Service, e, pod_capacity.reject_status),
     };
-    m.queue_wait.observe(arrived.elapsed());
-    tally.note(|l| l.queue_ms = Some(arrived.elapsed().as_secs_f64() * 1000.0));
+    let waited = arrived.elapsed();
+    m.queue_wait.observe(waited);
+    rs.stats.queue_wait.observe(waited);
+    tally.note(|l| l.queue_ms = Some(waited.as_secs_f64() * 1000.0));
 
     let Some(compiled) = &route.compiled else {
         tally.forget();

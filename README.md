@@ -180,6 +180,12 @@ Point your app's dependency URL at `http://<chokepoint-host>:8080`.
 python3 examples/tour/tour.py                              # another
 ```
 
+**To check a config without starting the server** (including `body_file` paths, `timeline` steps, and warnings for routes shadowed by an earlier route without `when`):
+
+```bash
+chokepoint check config.yaml
+```
+
 <details>
 <summary><b>🧰 Make targets</b></summary>
 
@@ -391,9 +397,9 @@ An expression is `{{ source | filter | filter }}`.
 | Filter | Effect |
 |---|---|
 | `json` | Writes a complete JSON value: strings quoted, objects and arrays as JSON, a missing value as `null`. **Use it outside quotes** |
-| `default:<value>` | Used when the value is missing, `null` or empty. The value is `'text'`, `"text"`, a number, `true`, `false` or `null` |
+| `default:<value>` | Used when the value is missing, `null` or empty. The value is `'text'`, `"text"`, a number, `true`, `false` or `null`. Quoted strings support `\'` / `\"` and `\\` (other escapes such as `\d` are kept as written) |
 | `upper`, `lower` | Changes the case of a string |
-| `capture:'<regex>'` | The regex's first group, or the whole match if it has none; missing if it does not match. Reads values out of XML or text bodies: `{{body \| capture:'<OrderId>(.*?)</OrderId>'}}`. Quote the regex; it cannot contain `}}` |
+| `capture:'<regex>'` | The regex's first group, or the whole match if it has none; missing if it does not match. Reads values out of XML or text bodies: `{{body \| capture:'<OrderId>(.*?)</OrderId>'}}`. Quote the regex; it cannot contain `}}`, and escaped quotes/backslashes follow the same rule as `default:` |
 | `raw` | Turns off JSON escaping for this value |
 
 A missing value renders as an empty string, or as `null` with `json`. Numbers, booleans, objects and arrays render as JSON in any case.
@@ -753,6 +759,7 @@ python3 examples/tour/tour.py                              # another: the reques
 | `chokepoint_route_requests_total{route,outcome}` | counter | Requests per route and outcome. `route` is the route's `name`, else `METHOD /path`, plus `when {...}` for a route with its own `when` |
 | `chokepoint_route_responses_total{route,response}` | counter | Which response answered: `default` or `responses[<i>]`, the variant's position |
 | `chokepoint_route_response_seconds{route}` | histogram | Arrival to response per route, for requests that got a slot |
+| `chokepoint_route_queue_wait_seconds{route}` | histogram | Time spent waiting for a slot, per route |
 | `chokepoint_route_in_flight{route}`, `chokepoint_route_queued{route}`, `chokepoint_route_config_max_concurrency{route}` | gauge | Slots and queue of each route with its own limits |
 | `chokepoint_network_faults_total{kind}` | counter | `reset` · `truncated` · `throttled` |
 | `chokepoint_timeline_running`, `chokepoint_timeline_applied_steps`, `chokepoint_timeline_skipped_steps` | gauge | Timeline progress, to mark steps on your graphs |

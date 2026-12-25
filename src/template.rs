@@ -116,9 +116,12 @@ fn parse_expr(inner: &str, path_params: &[&str]) -> Result<Seg, String> {
 pub(crate) fn split_unquoted(s: &str, sep: char) -> Result<Vec<&str>, String> {
     let mut out = Vec::new();
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let mut start = 0;
     for (i, c) in s.char_indices() {
         match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
             Some(q) if c == q => quote = None,
             None if c == '"' || c == '\'' => quote = Some(c),
             None if c == sep => {
@@ -252,15 +255,40 @@ fn parse_filter(s: &str) -> Result<Filter, String> {
 }
 
 pub(crate) fn parse_literal(a: &str) -> Result<Value, String> {
-    let quoted =
-        a.len() >= 2 && ((a.starts_with('"') && a.ends_with('"')) || (a.starts_with('\'') && a.ends_with('\'')));
-    if quoted {
-        return Ok(Value::String(a[1..a.len() - 1].to_string()));
+    let quote = match a.as_bytes() {
+        [b'"', .., b'"'] if a.len() >= 2 => Some('"'),
+        [b'\'', .., b'\''] if a.len() >= 2 => Some('\''),
+        _ => None,
+    };
+    if let Some(q) = quote {
+        return Ok(Value::String(unescape_quoted(&a[1..a.len() - 1], q)));
     }
     match serde_json::from_str::<Value>(a) {
         Ok(v @ (Value::Number(_) | Value::Bool(_) | Value::Null)) => Ok(v),
         _ => Err(format!("default value '{a}' must be a quoted string, a number, true, false or null")),
     }
+}
+
+/// Unescapes the matching quote (`\'` or `\"`) and `\\` inside a quoted literal.
+/// Other escapes such as `\d` are kept as written so regexes in `capture:` keep working.
+fn unescape_quoted(s: &str, quote: char) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(n) if n == quote || n == '\\' => out.push(n),
+                Some(n) => {
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A request value used outside a template, e.g. in a `when` condition: `body.amount`,
@@ -295,8 +323,8 @@ pub struct Ctx<'a> {
     pub body: &'a [u8],
     body_value: OnceLock<Option<Value>>,
     query_pairs: OnceLock<Vec<(String, String)>>,
-    /// Every random draw for this request: variant, latency, faults, generators.
-    rng: std::sync::Mutex<rand::rngs::StdRng>,
+    /// Created on `reseed` only; unseeded requests draw straight from `rand::rng()`.
+    rng: OnceLock<std::sync::Mutex<rand::rngs::StdRng>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -308,8 +336,6 @@ impl<'a> Ctx<'a> {
         headers: &'a HeaderMap,
         body: &'a [u8],
     ) -> Self {
-        use rand::SeedableRng;
-        let rng = std::sync::Mutex::new(rand::rngs::StdRng::from_rng(&mut rand::rng()));
         Self {
             method,
             path,
@@ -319,18 +345,25 @@ impl<'a> Ctx<'a> {
             body,
             body_value: OnceLock::new(),
             query_pairs: OnceLock::new(),
-            rng,
+            rng: OnceLock::new(),
         }
     }
 
     /// From now on, draws are the same for the same seed.
     pub fn reseed(&self, seed: u64) {
         use rand::SeedableRng;
-        *self.rng.lock().unwrap() = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut first = Some(rand::rngs::StdRng::seed_from_u64(seed));
+        let slot = self.rng.get_or_init(|| std::sync::Mutex::new(first.take().unwrap()));
+        if let Some(next) = first {
+            *slot.lock().unwrap() = next;
+        }
     }
 
-    pub fn with_rng<T>(&self, f: impl FnOnce(&mut rand::rngs::StdRng) -> T) -> T {
-        f(&mut self.rng.lock().unwrap())
+    pub fn with_rng<T>(&self, f: impl FnOnce(&mut (dyn rand::Rng + 'static)) -> T) -> T {
+        match self.rng.get() {
+            Some(rng) => f(&mut *rng.lock().unwrap()),
+            None => f(&mut rand::rng()),
+        }
     }
 
     /// The same request with the path parameters of the route that matched; anything
@@ -554,7 +587,38 @@ mod tests {
         assert_eq!(json("{{body.x | default:0 | json}}", body), "0");
         assert_eq!(json(r#"{{body.empty | default:"n/a"}}"#, body), "n/a");
         assert_eq!(json("{{body.x | default:'a|b'}}", body), "a|b");
+        assert_eq!(json(r"{{body.x | default:'it\'s\\ok'}}", body), r"it's\\ok");
+        assert_eq!(json(r#"{{body.x | default:"a\"b"}}"#, body), r#"a\"b"#);
         assert_eq!(json("{{body.name | raw}}", body), r#"Ali "Veli""#);
+    }
+
+    #[test]
+    fn escaped_quotes_in_literals_and_regex() {
+        assert_eq!(render(r"{{body.x | default:'a\'b'}}", &[], "", None, Escape::None), "a'b");
+        assert_eq!(render(r#"{{body.x | default:"a\"b"}}"#, &[], "", None, Escape::None), r#"a"b"#);
+        assert_eq!(render(r"{{body.x | default:'trail\\'}}", &[], "", None, Escape::None), r"trail\");
+        assert_eq!(render(r"{{body.x | default:'trail\\' | upper}}", &[], "", None, Escape::None), r"TRAIL\");
+        assert_eq!(
+            render(r#"{{body | capture:"title=\"([^\"]+)\""}}"#, &[], r#"<a title="hi"/>"#, None, Escape::None),
+            "hi"
+        );
+        assert_eq!(render(r"{{body | capture:'it\'s (\w+)'}}", &[], "it's fine", None, Escape::None), "fine");
+        assert_eq!(render(r"{{random.pick('a\'b', 'a\'b')}}", &[], "", None, Escape::None), "a'b");
+        assert_eq!(unescape_quoted(r"abc\", '\''), r"abc\");
+    }
+
+    #[test]
+    fn reseed_is_lazy_and_repeatable() {
+        let headers = HeaderMap::new();
+        let ctx = Ctx::new("GET", "/", None, &[], &headers, &[]);
+        assert!(ctx.rng.get().is_none(), "no StdRng created for unseeded requests");
+        let _ = ctx.with_rng(rand::RngExt::random::<u64>);
+        assert!(ctx.rng.get().is_none(), "drawing unseeded does not allocate StdRng");
+        ctx.reseed(42);
+        let a = ctx.with_rng(rand::RngExt::random::<u64>);
+        ctx.reseed(42);
+        let b = ctx.with_rng(rand::RngExt::random::<u64>);
+        assert_eq!(a, b);
     }
 
     #[test]
